@@ -22,7 +22,7 @@ from .colors import author_color
 from .icons import icon
 from .media import MediaError, Player, VideoReader, frame_to_qimage, probe
 from .layers import LayerStore, layer_order, make_layer, migrate
-from .panels import ComposeBox, LayersPanel, NotesTree, PlaylistPanel, PrefsDialog, scroll_wrap
+from .panels import ComposeBox, LayersPanel, NotesTree, PlaylistPanel, PrefsDialog, ShotNotesPanel, scroll_wrap
 from .playlist import EXT, Playlist, PlaylistError, find_by_name, new_id, now
 from .prefs import Prefs
 from .skd_dialog import SKDOpenDialog, Worker
@@ -105,6 +105,11 @@ class MainWindow(QMainWindow):
         self.hidden_layers: set[str] = set()
         self.hidden_comment_authors: set[str] = set()
         self.hidden_comments: set[str] = set()
+        self.sg_tasks: dict[int, dict] = {}   # Version id -> its shot's tasks, for addressing notes
+        self._tasks_loading: set[int] = set()
+        self.shot_notes: dict[int, dict] = {}  # Version id -> the ShotGrid notes on its shot
+        self._notes_loading: set[int] = set()
+        self._assets_loading = False  # the asset departments' assets, fetched once a playlist
         self.undo_stack: list = []
         self.redo_stack: list = []
         self.dirty = False
@@ -264,16 +269,21 @@ class MainWindow(QMainWindow):
         self.color = ColorPanel(self.prefs)
         self.brush = BrushPanel()
         self.layers_panel = LayersPanel()
+        self.shot_notes_panel = ShotNotesPanel()
         self.comment_tree = NotesTree("comments")
         self.compose = ComposeBox()
         comments_box = QWidget()
         cbl = QVBoxLayout(comments_box)
         cbl.setContentsMargins(0, 0, 0, 0)
         cbl.setSpacing(6)
+        cbl.addWidget(self.shot_notes_panel)
+        on_frame = QLabel("On this frame")
+        on_frame.setObjectName("Muted")
+        cbl.addWidget(on_frame)
         cbl.addWidget(self.comment_tree)
         cbl.addWidget(self.compose)
         for title, w in (("Layer blend mode", self.blend), ("Color", self.color), ("Brush", self.brush),
-                         ("Layers on this frame", self.layers_panel), ("Comments on this frame", comments_box)):
+                         ("Layers on this frame", self.layers_panel), ("Notes", comments_box)):
             il.addWidget(section_label(title))
             il.addWidget(w)
             sep = QWidget()
@@ -282,12 +292,12 @@ class MainWindow(QMainWindow):
             il.addWidget(sep)
         il.addStretch(1)
         scroll = scroll_wrap(insp)
-        scroll.setMinimumWidth(320)
+        scroll.setMinimumWidth(400)  # room for a note's status picker and the compose row
         split.addWidget(scroll)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
         split.setStretchFactor(2, 0)
-        split.setSizes([260, 900, 340])
+        split.setSizes([240, 840, 440])
 
         self.status = self.statusBar()
         self.author_btn = QPushButton()
@@ -466,6 +476,11 @@ class MainWindow(QMainWindow):
         self.comment_tree.itemToggled.connect(lambda ids, on: self._items_toggled("comments", ids, on))
         self.comment_tree.deleteRequested.connect(lambda ids: self.delete_records("comments", ids))
         self.compose.addRequested.connect(self.add_comment)
+        self.compose.assetsWanted.connect(self._load_assets)
+        self.shot_notes_panel.statusChosen.connect(self.set_note_status)
+        self.shot_notes_panel.editRequested.connect(self.edit_note)
+        self.shot_notes_panel.jumpRequested.connect(lambda f: self.player.info and self.player.seek(f))
+        self.shot_notes_panel.refreshRequested.connect(lambda: self._load_shot_notes(force=True))
         pp = self.playlist_panel
         pp.itemSelected.connect(self.open_item)
         pp.addRequested.connect(self.add_media_dialog)
@@ -691,6 +706,11 @@ class MainWindow(QMainWindow):
         self.player.unload()
         self.pl = pl
         self.cur = None
+        self.sg_tasks.clear()  # assignments change between reviews; fetch them again
+        self.shot_notes.clear()
+        self.compose.set_tasks(None)
+        self.compose.set_assets(None)
+        self.shot_notes_panel.set_notes(None)
         self.undo_stack, self.redo_stack = [], []
         self.dirty = False
         self.store = LayerStore()
@@ -787,6 +807,8 @@ class MainWindow(QMainWindow):
         if not item:
             return
         self.cur = iid
+        self._load_tasks()
+        self._load_shot_notes()
         path = self.resolved.get(iid)
         if not path:
             ref = item["media"]
@@ -1050,7 +1072,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _comment_label(c: dict) -> str:
-        return c["text"]
+        return f"{c['text']}\n↳ {skd.note_summary(c['sg_note'])}" if c.get("sg_note") else c["text"]
 
     def _refresh_frame_panels(self):
         f = self._frame()
@@ -1065,7 +1087,9 @@ class MainWindow(QMainWindow):
             self.settings["blend"] = active["blend"]
             self.blend.set_mode(active["blend"])
         it = self._item()
-        comments = [c for c in Playlist.live(it["comments"]) if c["frame"] == f] if it else []
+        listed = {n["id"] for n in (self.shot_notes.get(self._version_id()) or {}).get("notes", [])}
+        comments = [c for c in Playlist.live(it["comments"]) if c["frame"] == f
+                    and (c.get("sg_note") or {}).get("id") not in listed] if it else []
         self.comment_tree.set_groups(self._groups(comments, me), self.hidden_comment_authors,
                                      self.hidden_comments, me, self._comment_label)
         self.compose.set_frame(f)
@@ -1202,6 +1226,9 @@ class MainWindow(QMainWindow):
         if changes and skipped:
             self.status.showMessage(f"Deleted {len(changes)} {noun}. {skipped} by others can only be hidden. "
                                     "Undo with \u2318/Ctrl+Z.", 5000)
+        elif changes and any(after.get("sg_note") for _, _, after in changes):
+            self.status.showMessage(f"Deleted {len(changes)} {noun}. Notes already sent stay in ShotGrid. "
+                                    "Undo with \u2318/Ctrl+Z.", 6000)
         elif changes:
             self.status.showMessage(f"Deleted {len(changes)} {noun}. Undo with \u2318/Ctrl+Z.", 3000)
         elif skipped:
@@ -1214,11 +1241,11 @@ class MainWindow(QMainWindow):
                 rec = dict(rec, png=cur.get("png", ""), x=cur.get("x", 0), y=cur.get("y", 0))
         return self.pl.put_record(iid, kind, rec)
 
-    def _record_changes(self, changes):
-        """Apply changes to the current item and make them one undo step. Each change is either
-        (kind, record before or None, record after) or ("px", layer id, rect, pixels before, after),
-        for pixels already painted into the layer store."""
-        iid = self.cur
+    def _record_changes(self, changes, iid: str | None = None):
+        """Apply changes to an item (the current one unless iid says) and make them one undo step.
+        Each change is either (kind, record before or None, record after) or ("px", layer id,
+        rect, pixels before, after), for pixels already painted into the layer store."""
+        iid = iid or self.cur
         applied = []
         for ch in changes:
             if ch[0] == "px":
@@ -1283,13 +1310,221 @@ class MainWindow(QMainWindow):
         mine = [r["id"] for r in self.all_by_frame.get(self._frame(), []) if r["author"] == self.prefs.author]
         self.delete_records("layers", mine)
 
-    def add_comment(self, text: str):
-        if not self._item():
+    def add_comment(self, text: str, note: dict | None = None):
+        """Add a comment on this frame. With note ({"departments": [{"task", "kickback"}], "priority"})
+        it's first sent to ShotGrid as one Note for those tasks' artists, and added once ShotGrid has it."""
+        it = self._item()
+        if not it:
             return
+        iid, frame, pl, author = self.cur, self.player.frame, self.pl, self.prefs.author
+        vid = (it.get("sg") or {}).get("version_id")
+        if note is None or not vid:
+            self._add_comment(iid, frame, text)
+            self.compose.done()
+            return
+        self.compose.set_sending(True)
+        self.status.showMessage("Sending the note to ShotGrid…")
+        worker = Worker(lambda report, cancelled: skd.send_note(
+            vid, note["departments"], text, frame + 1, author, note["priority"]), self)
+
+        def sent(result):
+            rec = skd.note_record(result)
+            if self.pl is pl and pl.item(iid):
+                self._add_comment(iid, frame, text, rec)
+                self.compose.done()
+                self.status.showMessage(f"Sent. {skd.note_summary(rec)}", 8000)
+                if self.cur == iid:
+                    self._load_shot_notes(force=True)
+            else:
+                self.compose.set_sending(False)
+                self.status.showMessage(f"Sent, but its playlist was closed, so it isn't a comment here. {skd.note_summary(rec)}", 10000)
+            if result.get("kickback_error"):
+                QMessageBox.warning(self, "Couldn't set Kickback",
+                                    f"The note was sent, but a task's status didn't change to Kickback.\n\n{result['kickback_error']}")
+
+        def failed(message):
+            self.compose.set_sending(False)
+            self.status.clearMessage()
+            box = QMessageBox(QMessageBox.Icon.Warning, "Couldn't send the ShotGrid note", message, parent=self)
+            box.setInformativeText("Your comment is still in the box.")
+            only = box.addButton("Add as Comment Only", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is only and self.pl is pl and pl.item(iid):
+                self._add_comment(iid, frame, text)
+                self.compose.done()
+
+        worker.succeeded.connect(sent)
+        worker.failed.connect(failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _add_comment(self, iid: str, frame: int, text: str, sg_note: dict | None = None):
         t = now()
-        c = {"id": new_id(), "frame": self.player.frame, "author": self.prefs.author, "created": t, "modified": t,
+        c = {"id": new_id(), "frame": frame, "author": self.prefs.author, "created": t, "modified": t,
              "deleted": False, "text": text}
-        self._record_changes([("comments", None, c)])
+        if sg_note:
+            c["sg_note"] = sg_note
+        self._record_changes([("comments", None, c)], iid)
+
+    def _version_id(self) -> int | None:
+        return ((self._item() or {}).get("sg") or {}).get("version_id")
+
+    def _show_shot_notes(self):
+        vid = self._version_id()
+        data = self.shot_notes.get(vid)
+        if data is not None:
+            self.shot_notes_panel.set_notes(data, frames=skd.note_frames(self._item()))
+            self._refresh_frame_panels()
+
+    def _load_shot_notes(self, force: bool = False):
+        """Show the ShotGrid notes on the current clip's shot, fetching them in the background."""
+        vid = self._version_id()
+        if not vid:
+            self.shot_notes_panel.set_notes(None)
+            return
+        if vid in self.shot_notes and not force:
+            self._show_shot_notes()
+            return
+        if vid not in self.shot_notes:
+            self.shot_notes_panel.set_notes(None, "Loading this shot's notes from ShotGrid…")
+        if vid in self._notes_loading:
+            return
+        self._notes_loading.add(vid)
+        worker = Worker(lambda report, cancelled: skd.fetch_shot_notes(vid), self)
+
+        def loaded(data):
+            self._notes_loading.discard(vid)
+            self.shot_notes[vid] = data
+            if self._version_id() == vid:
+                self._show_shot_notes()
+
+        def failed(message):
+            self._notes_loading.discard(vid)
+            if self._version_id() == vid and vid not in self.shot_notes:
+                self.shot_notes_panel.set_notes(None, f"Couldn't load this shot's notes. {message}")
+
+        worker.succeeded.connect(loaded)
+        worker.failed.connect(failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def set_note_status(self, note_id: int, status: str):
+        """Change a ShotGrid note's status from its card; put it back if ShotGrid refuses."""
+        vid = self._version_id()
+        data = self.shot_notes.get(vid) or {}
+        note = next((n for n in data.get("notes", []) if n["id"] == note_id), None)
+        if not vid or note is None or note["status"] == status:
+            return
+        before = note["status"]
+        note["status"] = status
+        self.status.showMessage("Changing the note's status in ShotGrid…")
+        worker = Worker(lambda report, cancelled: skd.set_note_status(vid, note_id, status), self)
+
+        def done(_):
+            names = dict(data.get("statuses") or [])
+            self.status.showMessage(f"Note set to {names.get(status, status)}.", 4000)
+
+        def failed(message):
+            note["status"] = before
+            if self._version_id() == vid:
+                self.shot_notes_panel.set_status(note_id, before)
+            self.status.clearMessage()
+            QMessageBox.warning(self, "Couldn't change the note's status", message)
+
+        worker.succeeded.connect(done)
+        worker.failed.connect(failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _load_assets(self):
+        """Fetch the assets the asset departments' notes can be about, for the comment box."""
+        if self._assets_loading:
+            return
+        self._assets_loading = True
+        worker = Worker(lambda report, cancelled: skd.fetch_assets(), self)
+
+        def loaded(data):
+            self._assets_loading = False
+            self.compose.set_assets(data)
+
+        def failed(message):
+            self._assets_loading = False
+            self.compose.set_assets(None, "Couldn't load the assets")
+            self.status.showMessage(f"Couldn't load the assets from ShotGrid. {message}", 10000)
+
+        worker.succeeded.connect(loaded)
+        worker.failed.connect(failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def edit_note(self, note_id: int, text: str, priority: str, was: str):
+        """Save a note's new text and priority to ShotGrid, as this machine's user, whose ShotGrid
+        permissions decide whether they may. On a refusal the editor stays open."""
+        vid = self._version_id()
+        card = self.shot_notes_panel.cards.get(note_id)
+        if not vid or card is None:
+            return
+        card.set_busy(True)
+        self.status.showMessage("Saving the note to ShotGrid…")
+        worker = Worker(lambda report, cancelled: skd.edit_note(vid, note_id, text, priority, was), self)
+
+        def done(result):
+            data = self.shot_notes.get(vid) or {}
+            for n in data.get("notes", []):
+                if n["id"] == note_id:
+                    n["content"], n["priority"] = result["content"], result["priority"]
+            self.status.showMessage("Note saved.", 4000)
+            if self._version_id() == vid:
+                self._show_shot_notes()
+
+        def failed(message):
+            self.status.clearMessage()
+            c = self.shot_notes_panel.cards.get(note_id)
+            if c is not None:
+                c.set_busy(False)
+            QMessageBox.warning(self, "Couldn't save the note", message)
+
+        worker.succeeded.connect(done)
+        worker.failed.connect(failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _load_tasks(self):
+        """Fill the comment box's department picker for the current clip's ShotGrid Version,
+        fetching the shot's tasks in the background the first time."""
+        it = self._item()
+        vid = ((it or {}).get("sg") or {}).get("version_id")
+        if not vid:
+            self.compose.set_tasks(None)
+            return
+        if vid in self.sg_tasks:
+            self.compose.set_tasks(self.sg_tasks[vid])
+            return
+        self.compose.set_tasks(None, "Loading departments from ShotGrid…")
+        if vid in self._tasks_loading:
+            return
+        self._tasks_loading.add(vid)
+        worker = Worker(lambda report, cancelled: skd.fetch_tasks(vid), self)
+
+        def current():
+            return ((self._item() or {}).get("sg") or {}).get("version_id") == vid
+
+        def loaded(tasks):
+            self._tasks_loading.discard(vid)
+            self.sg_tasks[vid] = tasks
+            if current():
+                self.compose.set_tasks(tasks)
+
+        def failed(message):
+            self._tasks_loading.discard(vid)
+            if current():
+                self.compose.set_tasks(None, "Comment only (couldn't reach ShotGrid)", message)
+
+        worker.succeeded.connect(loaded)
+        worker.failed.connect(failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _apply_history(self, entry, undo: bool):
         frame = None

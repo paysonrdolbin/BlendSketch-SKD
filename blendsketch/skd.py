@@ -134,11 +134,13 @@ def group_by_department(rows: list[dict]) -> dict[str, list[ReviewPlaylist]]:
 
 # ---------------------------------------------------------------- ShotGrid
 
-def _helper(*args: str) -> object:
+def _helper(*args: str, stdin: object = None) -> object:
+    """Run sg_helper.py with the pipeline's Python. stdin, if given, is sent to it as JSON."""
     if not os.path.isfile(PIPELINE_PYTHON):
         raise SKDError(f"The sandwich pipeline isn't available on this machine ({PIPELINE_PYTHON} is missing).")
     try:
         r = subprocess.run([PIPELINE_PYTHON, "-I", HELPER, PIPELINE_SRC, *args],
+                           input=json.dumps(stdin) if stdin is not None else None,
                            capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise SKDError(f"Couldn't reach ShotGrid: {e}") from e
@@ -158,6 +160,172 @@ def fetch_playlists() -> dict[str, list[ReviewPlaylist]]:
 def fetch_versions(playlist_id: int) -> dict:
     """{"playlist": {id, code}, "versions": [...]} in the playlist's order."""
     return _helper("versions", str(playlist_id))
+
+
+# ---------------------------------------------------------------- review notes
+
+# Note priorities: ShotGrid code (High, Medium, Low, Could Be Better), then the label SKD uses.
+# ShotGrid's default is 2.
+PRIORITIES: list[tuple[str, str]] = [("1", "Priority 1"), ("2", "Priority 2"), ("3", "Priority 3"), ("cb", "CBB")]
+DEFAULT_PRIORITY = "2"
+PRIORITY_LABELS = dict(PRIORITIES)
+
+
+def fetch_tasks(version_id: int) -> dict:
+    """The departments (tasks) on a Version's shot, for addressing a note:
+    {"version", "code", "entity", "default": task id or None, "tasks": [{id, name, step, assignees, status}]}."""
+    return _helper("tasks", str(int(version_id)))
+
+
+def fetch_assets() -> dict:
+    """The assets an asset department's note can be about (sg_helper.assets):
+    {"steps": ["Modeling", ...], "assets": [{id, name, group, type, tasks: [{id, name, step, assignees, status}]}]}."""
+    return _helper("assets")
+
+
+def asset_groups(assets: list[dict], step: str) -> list[str]:
+    """The groups (asset folders) to pick from for an asset department, A to Z."""
+    return sorted({a["group"] for a in assets if any(t["step"] == step for t in a["tasks"])}, key=str.lower)
+
+
+def asset_choices(assets: list[dict], step: str, group: str) -> list[tuple[int, str]]:
+    """(task id, label) for an asset department's tasks in a group: "Mailbox — Hanna Song", with the
+    task's name when the asset has several in the department ("Mr. Yoon · Facial Rig — ...")."""
+    out = []
+    for a in assets:
+        if a["group"] != group:
+            continue
+        ts = [t for t in a["tasks"] if t["step"] == step]
+        for t in ts:
+            name = a["name"] if len(ts) == 1 else f"{a['name']} · {t['name'] or t['step']}"
+            out.append((t["id"], f"{name} — {', '.join(t['assignees']) or 'nobody assigned'}"))
+    return out
+
+
+def task_labels(tasks: list[dict]) -> list[tuple[int, str]]:
+    """(task id, label) for a department picker: "Lighting — Payson Dolbin", with the task's
+    name too when a department has several tasks on the shot ("FX · FX_2 — Gavin Nelson")."""
+    per_step: dict[str, int] = {}
+    for t in tasks:
+        per_step[t["step"]] = per_step.get(t["step"], 0) + 1
+    out = []
+    for t in tasks:
+        dept = t["step"] if per_step[t["step"]] == 1 or not t["name"] or t["name"] == t["step"] else f"{t['step']} · {t['name']}"
+        who = ", ".join(t["assignees"]) or "nobody assigned"
+        out.append((t["id"], f"{dept} — {who}"))
+    return out
+
+
+def byu_id() -> str:
+    """Who this desktop user is to ShotGrid: their Linux login, which is their BYU ID (never the
+    name in Preferences, which anyone can change)."""
+    import getpass
+    return getpass.getuser().strip().lower()
+
+
+def send_note(version_id: int, departments: list[dict], text: str, frame: int | None, author: str,
+              priority: str = DEFAULT_PRIORITY, as_id: str | None = None) -> dict:
+    """Create one ShotGrid Note on the Version for the chosen tasks' assignees (see sg_helper.note).
+    departments: [{"task": task id, "kickback": bool}], the first naming the note. `frame` is as
+    shown to the user (1-based). The Note is created as the ShotGrid user with BYU ID as_id
+    (this machine's login unless given), under their permissions. Returns {"id", "priority", "departments": [{task, step, to,
+    kickback, asset?}], the first department's fields, and "kickback_error" if the note went in
+    but a status didn't change}."""
+    if priority not in PRIORITY_LABELS:
+        raise SKDError(f"Unknown priority {priority!r}.")
+    depts = [{"task": int(d["task"]), "kickback": bool(d.get("kickback"))} for d in departments]
+    return _helper("note", stdin={"version": int(version_id), "departments": depts, "text": text, "frame": frame,
+                                  "author": author, "priority": priority, "as": as_id or byu_id()})
+
+
+def fetch_shot_notes(version_id: int) -> dict:
+    """The review Notes on a Version's shot, newest first (sg_helper.shot_notes):
+    {"version", "entity", "statuses": [[code, name]], "notes": [{id, subject, content, author, created,
+    to, status, priority, step, task, versions}]}."""
+    return _helper("shot_notes", str(int(version_id)))
+
+
+def set_note_status(version_id: int, note_id: int, status: str, as_id: str | None = None) -> dict:
+    """Change the status of a Note on the Version's shot, as the ShotGrid user with BYU ID as_id
+    (this machine's login unless given), under their permissions. Returns {"id", "status"}."""
+    return _helper("note_status", stdin={"version": int(version_id), "note": int(note_id), "status": str(status),
+                                         "as": as_id or byu_id()})
+
+
+def whois(byu_id: str) -> dict:
+    """{"id", "name"}: the ShotGrid person with this BYU ID (SKDError if there's no one)."""
+    return _helper("whois", byu_id)
+
+
+def edit_note(version_id: int, note_id: int, text: str, priority: str, was: str, as_id: str | None = None) -> dict:
+    """Change a Note's text and priority as the ShotGrid user with BYU ID as_id (this machine's
+    login unless given), under their permissions. `was` is the Note's content as loaded; if
+    ShotGrid's differs, nothing changes. Returns {"id", "content", "priority"}."""
+    if priority not in PRIORITY_LABELS:
+        raise SKDError(f"Unknown priority {priority!r}.")
+    return _helper("note_edit", stdin={"version": int(version_id), "note": int(note_id), "text": text,
+                                       "priority": priority, "was": was, "as": as_id or byu_id()})
+
+
+def note_text(note: dict) -> str:
+    """A Note's text without the "(frame 12 of A_140_v025, from BlendSketch)" line BlendSketch adds."""
+    return re.sub(r"\n*\([^()\n]*from BlendSketch\)\s*$", "", note.get("content") or "").strip()
+
+
+def note_frames(item: dict | None) -> dict[int, int]:
+    """ShotGrid note id -> the frame of the comment that became it, for the clip's comments."""
+    out = {}
+    for c in ((item or {}).get("comments") or {}).values():
+        n = c.get("sg_note")
+        if n and not c.get("deleted"):
+            out[int(n["id"])] = c["frame"]
+    return out
+
+
+def _dept_record(d: dict) -> dict:
+    out = {"step": str(d.get("step") or ""), "task": str(d.get("task") or ""), "to": [str(n) for n in d.get("to") or []],
+           "kickback": bool(d.get("kickback"))}
+    if d.get("asset"):
+        out["asset"] = str(d["asset"])
+    return out
+
+
+def note_record(result: dict) -> dict:
+    """What a comment keeps about the ShotGrid note it became (shown under the comment): the first
+    department's step, task, asset; everyone it went to; and, for several, each department."""
+    depts = [_dept_record(d) for d in result.get("departments") or [result]]
+    to = []
+    for d in depts:
+        to += [n for n in d["to"] if n not in to]
+    rec = {"id": int(result["id"]), **depts[0], "to": to, "priority": str(result.get("priority") or DEFAULT_PRIORITY),
+           "kickback": any(d["kickback"] for d in depts)}
+    if len(depts) > 1:
+        rec["departments"] = depts
+    return rec
+
+
+def _dept_label(d: dict) -> str:
+    return " · ".join(x for x in (d.get("step") or d.get("task"), d.get("asset")) if x)
+
+
+def note_summary(sg_note: dict) -> str:
+    """One line for a sent comment: "ShotGrid note to Payson Dolbin (Lighting) · Priority 1 · Kickback",
+    or for several departments "ShotGrid note to Hanna Song (Shading · Mailbox, Kickback), Shinnae
+    Lee (Lighting) · Priority 1"."""
+    prio = PRIORITY_LABELS.get(sg_note.get("priority"), PRIORITY_LABELS[DEFAULT_PRIORITY])
+    depts = sg_note.get("departments") or []
+    if len(depts) > 1:
+        each = []
+        for d in depts:
+            what = ", ".join(x for x in (_dept_label(d), "Kickback" if d.get("kickback") else "") if x)
+            each.append((", ".join(d.get("to") or []) or "nobody assigned") + (f" ({what})" if what else ""))
+        return f"ShotGrid note to {', '.join(each)} · {prio}"
+    who = ", ".join(sg_note.get("to") or []) or "nobody assigned"
+    dept = _dept_label(sg_note)
+    parts = [f"ShotGrid note to {who}" + (f" ({dept})" if dept else ""), prio]
+    if sg_note.get("kickback"):
+        parts.append("Kickback")
+    return " · ".join(parts)
 
 
 # ---------------------------------------------------------------- files

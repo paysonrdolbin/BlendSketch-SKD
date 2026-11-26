@@ -90,6 +90,8 @@ QScrollBar:horizontal {{ height: 0; }}
 
 #SectionLabel {{ color: {MUTED}; font-size: 11px; font-weight: 600; letter-spacing: 1px; }}
 #Muted {{ color: {MUTED}; font-size: 12px; }}
+#Inspector QFrame#NoteCard {{ background: {WELL}; border: 1px solid {LINE}; border-radius: 6px; }}
+#Inspector QFrame#NoteCard QLabel {{ background: transparent; border: none; }}
 #Value {{ color: {MUTED}; font-family: Menlo, Consolas, monospace; font-size: 12px; min-width: 36px; }}
 #ChanLabel {{ color: {MUTED}; font-family: Menlo, Consolas, monospace; font-size: 12px; }}
 #Timecode {{ font-family: Menlo, Consolas, monospace; font-size: 13px; background: {WELL}; border: 1px solid {LINE}; border-radius: 5px; padding: 3px 8px; }}

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from blendsketch.app import App, STYLE, checkbox_style  # noqa: E402
 from blendsketch.playlist import Playlist  # noqa: E402
+from blendsketch.panels import RAW_ROLE  # noqa: E402
 from blendsketch.prefs import Prefs  # noqa: E402
 from blendsketch.window import MainWindow  # noqa: E402
 
@@ -480,6 +481,184 @@ def main():
     assert win.dirty, "converting asks to be saved"
     win.save()
     assert Playlist.open(v1).data["version"] == 2
+    win.dirty = False
+
+    # comments on a ShotGrid Version can be sent as notes to a department's artist (ShotGrid stubbed)
+    from blendsketch import skd
+    sent = []
+    tasks = {"version": 77, "code": "A_140_v025_lighting", "entity": "A_140", "default": 2, "tasks": [
+        {"id": 1, "name": "Final Animation", "step": "Animation", "assignees": ["Helen Seaman"], "status": "apr"},
+        {"id": 2, "name": "Final Lighting", "step": "Lighting", "assignees": ["Shinnae Lee"], "status": "rfr"}],
+        "asset_steps": ["Modeling", "Rigging", "Shading"]}
+    skd.fetch_tasks = lambda vid: tasks
+    shot = {"version": 77, "entity": "A_140", "statuses": [["opn", "Open"], ["clsd", "Closed"]], "notes": [
+        {"id": 50, "subject": "Note from Editorial", "content": "Better contact on the toss", "author": "Hailey Wills",
+         "created": "2026-11-20T15:06:06-07:00", "to": ["Helen Seaman"], "status": "opn", "priority": "2", "step": "",
+         "task": "", "versions": []}]}
+    skd.fetch_shot_notes = lambda vid: shot
+    statuses = []
+    skd.set_note_status = lambda vid, nid, st: statuses.append((vid, nid, st)) or {"id": nid, "status": st}
+    skd.send_note = lambda *a: sent.append(a) or {"id": 900, "step": "Animation", "task": "Final Animation",
+                                                  "to": ["Helen Seaman"], "priority": a[5], "kickback": a[1][0]["kickback"]}
+    iid = win.cur
+    win.pl.item(iid)["sg"] = {"version_id": 77, "code": "A_140_v025_lighting", "shot": "A_140", "artist": "Shinnae Lee"}
+    win.cur = None
+    win.open_item(iid)
+    cb = win.compose
+    assert wait_for(lambda: cb.dept.count() == 7), "departments load, then a separator and the asset departments"
+    assert cb.dept.currentText() == "Lighting — Shinnae Lee", "the Version's own department is picked"
+    sn = win.shot_notes_panel
+    assert wait_for(lambda: 50 in sn.cards), "the shot's ShotGrid notes load"
+    card = sn.cards[50]
+    card.status.setCurrentIndex(1)
+    card.statusChosen.emit(50, "clsd")
+    assert wait_for(lambda: statuses == [(77, 50, "clsd")]) and shot["notes"][0]["status"] == "clsd"
+    # editing a note: ShotGrid decides (stubbed); a refusal keeps the editor open with the text
+    edits = []
+    from PySide6.QtWidgets import QMessageBox as _MB
+    warned = []
+    _MB.warning = lambda *a: warned.append(a[2])
+
+    def refuse(*a):
+        raise skd.SKDError("ShotGrid: ShotGrid doesn't let Dana edit this note.")
+    skd.edit_note = refuse
+    card.start_edit()
+    assert card.editor is not None and card.edit_text.toPlainText() == "Better contact on the toss"
+    win.show()
+    pump(0.3)
+    sn.grab().save(os.path.join(SHOTS, "9_edit_note.png"))
+    card.edit_text.setPlainText("Better contact on the toss, frames 10-14")
+    card._save()
+    assert wait_for(lambda: warned) and "doesn't let" in warned[0]
+    card = sn.cards[50]
+    assert card.editor is not None and card.edit_save.isEnabled(), "still editing after a refusal"
+    skd.edit_note = lambda vid, nid, text, prio, was: edits.append((vid, nid, text, prio, was)) or {
+        "id": nid, "content": text, "priority": prio}
+    card.edit_priority.setCurrentIndex(card.edit_priority.findData("1"))
+    card._save()
+    assert wait_for(lambda: edits) and edits[0] == (77, 50, "Better contact on the toss, frames 10-14", "1",
+                                                    "Better contact on the toss"), edits
+    assert wait_for(lambda: sn.cards.get(50) is not card) and sn.cards[50].editor is None
+    assert shot["notes"][0]["content"] == "Better contact on the toss, frames 10-14" and shot["notes"][0]["priority"] == "1"
+    sn.cards[50].start_edit()
+    sn.cards[50].stop_edit()
+    assert sn.cards[50].editor is None and sn.cards[50].text.isVisibleTo(sn.cards[50])
+    assert cb.add.text() == "Send note" and cb.kickback.isEnabled()
+    cb.dept.setCurrentIndex(cb.dept.findData(1))
+    cb.set_priority("1")
+    cb.kickback.setChecked(True)
+    cb.text.setPlainText("Arc on the hand is popping")
+    cb._submit()
+    assert wait_for(lambda: not cb.sending), "sends in the background"
+    assert sent == [(77, [{"task": 1, "kickback": True}], "Arc on the hand is popping", win.player.frame + 1,
+                     prefs.author, "1")], sent
+    c = next(c for c in Playlist.live(win._item()["comments"]) if c["text"] == "Arc on the hand is popping")
+    assert c["sg_note"] == {"id": 900, "step": "Animation", "task": "Final Animation", "to": ["Helen Seaman"],
+                            "priority": "1", "kickback": True}
+    assert "ShotGrid note to Helen Seaman (Animation) · Priority 1 · Kickback" in win._comment_label(c)
+    assert cb.text.toPlainText() == "" and not cb.kickback.isChecked(), "kickback is never sticky"
+    # the sent note joins the shot's list (with a jump to its frame), so the frame list doesn't repeat it
+    shot["notes"].insert(0, {"id": 900, "subject": "dana's Note on A_140", "content": "Arc on the hand is popping\n\n(frame 1 of A_140_v025_lighting, from BlendSketch)",
+                             "author": "dana", "created": None, "to": ["Helen Seaman"], "status": "opn", "priority": "1",
+                             "step": "Animation", "task": "Final Animation", "versions": [77]})
+    win._load_shot_notes(force=True)
+    assert wait_for(lambda: 900 in sn.cards)
+    labels = [win.comment_tree.topLevelItem(i).child(k).data(0, RAW_ROLE) for i in range(win.comment_tree.topLevelItemCount())
+              for k in range(win.comment_tree.topLevelItem(i).childCount())]
+    assert "Arc on the hand is popping" not in " ".join(labels or [""]), labels
+    pump(0.3)
+    win.show()  # closed by the save tests above; layouts only run while it shows
+    pump(0.5)
+    win.grab().save(os.path.join(SHOTS, "6_sg_note.png"))
+
+    def fail(*a):
+        raise skd.SKDError("ShotGrid: Fault: no permission")
+    skd.send_note = fail
+    from PySide6.QtWidgets import QMessageBox
+    QMessageBox.exec = lambda box: QMessageBox.StandardButton.Cancel
+    n = len(Playlist.live(win._item()["comments"]))
+    cb.text.setPlainText("This one fails")
+    cb._submit()
+    assert wait_for(lambda: not cb.sending)
+    assert len(Playlist.live(win._item()["comments"])) == n and cb.text.toPlainText() == "This one fails", "kept to retry"
+    # an asset department asks which asset: its group (the shot's own assets first), then the asset
+    assets_asked = []
+    assets = {"steps": ["Modeling", "Rigging", "Shading"], "assets": [
+        {"id": 13001, "name": "Mailbox", "group": "Exterior", "type": "Set Piece", "tasks": [
+            {"id": 70001, "name": "Shading", "step": "Shading", "assignees": ["Hanna Song"], "status": "wtg"}]},
+        {"id": 13002, "name": "Fire Hydrant", "group": "Exterior", "type": "Set Piece", "tasks": [
+            {"id": 70005, "name": "Shading", "step": "Shading", "assignees": [], "status": "wtg"}]},
+        {"id": 13094, "name": "Mr. Yoon", "group": "Character", "type": "Character", "tasks": [
+            {"id": 70006, "name": "Shading", "step": "Shading", "assignees": ["Payson Dolbin"], "status": "ip"}]}]}
+    skd.fetch_assets = lambda: assets_asked.append(1) or assets
+    skd.send_note = lambda *a: sent.append(a) or {"id": 901, "step": "Shading", "task": "Shading", "to": ["Hanna Song"],
+                                                  "priority": a[5], "kickback": a[1][0]["kickback"], "asset": "Mailbox"}
+    cb.dept.setCurrentIndex(cb.dept.findData("Shading"))
+    assert cb.asset_row.isVisible()
+    assert wait_for(lambda: cb.assets is not None) and assets_asked == [1]
+    assert [cb.group.itemText(i) for i in range(cb.group.count())] == ["Character", "Exterior"]
+    assert cb.asset.currentText() == "Mr. Yoon — Payson Dolbin"
+    cb.group.setCurrentIndex(1)
+    cb.rows[0].group_chosen()
+    assert [cb.asset.itemText(i) for i in range(cb.asset.count())] == ["Mailbox — Hanna Song", "Fire Hydrant — nobody assigned"]
+    assert cb.task() == 70001 and cb.add.text() == "Send note" and cb.kickback.isEnabled()
+    cb.kickback.setChecked(True)
+    cb.text.setPlainText("Mailbox paint is too saturated")
+    pump(0.3)
+    win.grab().save(os.path.join(SHOTS, "7_asset_note.png"))
+    cb.grab().save(os.path.join(SHOTS, "7_asset_compose.png"))
+    cb._submit()
+    assert wait_for(lambda: not cb.sending)
+    assert sent[-1][1] == [{"task": 70001, "kickback": True}], sent[-1]
+    c = next(c for c in Playlist.live(win._item()["comments"]) if c["text"] == "Mailbox paint is too saturated")
+    assert c["sg_note"]["asset"] == "Mailbox"
+    assert "ShotGrid note to Hanna Song (Shading · Mailbox)" in win._comment_label(c)
+    cb.dept.setCurrentIndex(cb.dept.findData("Modeling"))
+    assert cb.group.itemText(0) == "No assets have a Modeling task" and cb.task() is None and not cb.add.isEnabled()
+    assert assets_asked == [1], "assets are fetched once"
+    win.dirty = False
+
+    # one note to several departments: a shot department and an asset department, kickback on one
+    skd.send_note = lambda *a: sent.append(a) or {"id": 902, "priority": a[5], "departments": [
+        {"task": "Final Lighting", "step": "Lighting", "to": ["Shinnae Lee"], "kickback": False},
+        {"task": "Shading", "step": "Shading", "to": ["Hanna Song"], "kickback": True, "asset": "Mailbox"}]}
+    cb.dept.setCurrentIndex(cb.dept.findData(2))
+    assert cb.more.isEnabled() and len(cb.rows) == 1
+    cb.more.click()
+    pump(0.1)  # a widget added to a showing window shows on the next event loop pass
+    row2 = cb.rows[1]
+    assert row2.dept.currentText() == "Choose a department…" and not cb.add.isEnabled(), "an unchosen row can't send"
+    row2.dept.setCurrentIndex(row2.dept.findData("Shading"))
+    assert row2.asset_row.isVisible() and row2.group.currentText() == "Exterior", "the group last chosen"
+    row2.group.setCurrentIndex(row2.group.findText("Exterior"))
+    row2.group_chosen()
+    assert row2.task() == 70001, "the last asset chosen for Shading"
+    row2.kickback.setChecked(True)
+    assert cb.add.text() == "Send note to 2" and cb.add.isEnabled()
+    cb.text.setPlainText("Light and paint both fight the mailbox")
+    pump(0.3)
+    cb.grab().save(os.path.join(SHOTS, "8_two_departments.png"))
+    cb._submit()
+    assert wait_for(lambda: not cb.sending)
+    assert sent[-1][1] == [{"task": 2, "kickback": False}, {"task": 70001, "kickback": True}], sent[-1]
+    c = next(c for c in Playlist.live(win._item()["comments"]) if c["text"] == "Light and paint both fight the mailbox")
+    assert "ShotGrid note to Shinnae Lee (Lighting), Hanna Song (Shading · Mailbox, Kickback)" in win._comment_label(c)
+    assert len(cb.rows) == 1, "the extra department clears after sending"
+    cb.more.click()
+    cb.rows[1].remove.click()
+    pump(0.1)
+    assert len(cb.rows) == 1
+    cb.more.click()
+    cb.dept.setCurrentIndex(0)
+    assert len(cb.rows) == 1, "Comment only drops the other departments"
+    win.dirty = False
+
+    cb.dept.setCurrentIndex(0)
+    assert not cb.asset_row.isVisible()
+    assert cb.add.text() == "Add comment" and not cb.kickback.isEnabled()
+    cb.text.setPlainText("This one fails")
+    cb._submit()
+    assert len(Playlist.live(win._item()["comments"])) == n + 3, "comment only doesn't touch ShotGrid"
     win.dirty = False
     print("ALL OK")
 

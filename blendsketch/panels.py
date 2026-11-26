@@ -7,11 +7,12 @@ import datetime as dt
 from PySide6.QtCore import QItemSelectionModel, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout, QLabel,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox,
     QHeaderView, QStyle, QStyleOptionViewItem, QToolButton, QTreeWidget, QTreeWidgetItem, QMenu, QVBoxLayout, QWidget,
 )
 
+from . import skd
 from .colors import author_color
 from .icons import icon
 from .strokes import BLENDS
@@ -601,8 +602,439 @@ class LayersPanel(QWidget):
         self.opacity.blockSignals(False)
 
 
+class NoteCard(QFrame):
+    """One ShotGrid Note: who wrote it, when, its priority, its text, who it's for, and its status."""
+
+    statusChosen = Signal(int, str)   # note id, status code
+    jumpRequested = Signal(int)       # frame
+    editRequested = Signal(int, str, str, str)  # note id, new text, priority code, the content it was
+    resized = Signal()                # editing opened or closed
+
+    def __init__(self, note: dict, statuses: list, frame: int | None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("NoteCard")
+        self.note_id = note["id"]
+        self.note = note
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 8)
+        lay.setSpacing(3)
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        who = QLabel(note["author"] or "ShotGrid")
+        who.setStyleSheet(f"color: {author_color(note['author'] or '?')}; font-weight: 600;")
+        top.addWidget(who)
+        when = dt.datetime.fromisoformat(note["created"]).timestamp() if note.get("created") else None
+        meta = " · ".join(x for x in (when and fmt_time(when), skd.PRIORITY_LABELS.get(note.get("priority") or "", "")) if x)
+        if meta:
+            m = QLabel(meta)
+            m.setObjectName("Muted")
+            top.addWidget(m)
+        top.addStretch(1)
+        if frame is not None:
+            jump = QToolButton()
+            jump.setObjectName("BlendChip")
+            jump.setText(f"Frame {frame + 1}")
+            jump.setToolTip("Go to the frame this note was written on")
+            jump.clicked.connect(lambda: self.jumpRequested.emit(frame))
+            top.addWidget(jump)
+        self.edit_btn = QToolButton()
+        self.edit_btn.setObjectName("BlendChip")
+        self.edit_btn.setText("Edit")
+        self.edit_btn.setToolTip("Change this note's text and priority in ShotGrid (if your ShotGrid permissions allow it)")
+        self.edit_btn.clicked.connect(self.start_edit)
+        top.addWidget(self.edit_btn)
+        self.status = QComboBox()
+        self.status.setToolTip("This note's status in ShotGrid")
+        for code, name in statuses:
+            self.status.addItem(name, code)
+        self.set_status(note.get("status"))
+        self.status.activated.connect(lambda i: self.statusChosen.emit(self.note_id, self.status.itemData(i)))
+        top.addWidget(self.status)
+        lay.addLayout(top)
+        subject = note.get("subject") or ""
+        if subject and not any(subject.endswith(f"'s Note on {e}") for e in [note.get("_entity", "")] + (note.get("assets") or [])):
+            sub = QLabel(subject)
+            sub.setWordWrap(True)
+            sub.setStyleSheet("font-weight: 600;")
+            lay.addWidget(sub)
+        text = QLabel(skd.note_text(note) or "(no text)")
+        text.setWordWrap(True)
+        text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(text)
+        self.text = text
+        self.editor = None  # the edit form, while editing
+        to = ", ".join(note.get("to") or [])
+        dept = note.get("step") or note.get("task")
+        about = ", ".join(note.get("assets") or [])
+        if to or dept or about:
+            t = QLabel("→ " + " · ".join(x for x in (to, dept, about) if x))
+            t.setObjectName("Muted")
+            t.setWordWrap(True)
+            lay.addWidget(t)
+        if note.get("status") in ("clsd", "obe", "nana", "oop"):
+            text.setStyleSheet("color: #8a91a2;")
+
+    def start_edit(self):
+        """Swap the text for an editor with the note's priority, Save and Cancel."""
+        if self.editor is not None:
+            return
+        self.editor = ed = QWidget()
+        el = QVBoxLayout(ed)
+        el.setContentsMargins(0, 2, 0, 0)
+        el.setSpacing(4)
+        self.edit_text = QPlainTextEdit(skd.note_text(self.note))
+        self.edit_text.setObjectName("Compose")
+        self.edit_text.setFixedHeight(72)
+        el.addWidget(self.edit_text)
+        row = QHBoxLayout()
+        self.edit_priority = QComboBox()
+        self.edit_priority.setToolTip("The note's priority")
+        for code, label in skd.PRIORITIES:
+            self.edit_priority.addItem(label, code)
+        i = self.edit_priority.findData(self.note.get("priority") or skd.DEFAULT_PRIORITY)
+        self.edit_priority.setCurrentIndex(max(i, 0))
+        row.addWidget(self.edit_priority)
+        row.addStretch(1)
+        self.edit_cancel = QPushButton("Cancel")
+        self.edit_cancel.clicked.connect(self.stop_edit)
+        row.addWidget(self.edit_cancel)
+        self.edit_save = QPushButton("Save")
+        self.edit_save.clicked.connect(self._save)
+        row.addWidget(self.edit_save)
+        el.addLayout(row)
+        lay = self.layout()
+        lay.insertWidget(lay.indexOf(self.text) + 1, ed)
+        self.text.hide()
+        self.edit_btn.setEnabled(False)
+        self.resized.emit()
+        self.edit_text.setFocus()
+
+    def stop_edit(self):
+        if self.editor is None:
+            return
+        self.editor.hide()
+        self.editor.deleteLater()
+        self.editor = None
+        self.text.show()
+        self.edit_btn.setEnabled(True)
+        self.resized.emit()
+
+    def set_busy(self, on: bool):
+        """Saving: the editor waits; if ShotGrid refuses, it's back as it was, to fix or cancel."""
+        if self.editor is not None:
+            for w in (self.edit_text, self.edit_priority, self.edit_cancel, self.edit_save):
+                w.setEnabled(not on)
+            self.edit_save.setText("Saving…" if on else "Save")
+
+    def _save(self):
+        text = self.edit_text.toPlainText().strip()
+        if not text:
+            return
+        self.editRequested.emit(self.note_id, text, self.edit_priority.currentData(), self.note.get("content") or "")
+
+    def set_status(self, code: str | None):
+        i = self.status.findData(code)
+        if i < 0 and code:  # a status this list doesn't know: show it rather than pretend
+            self.status.addItem(code, code)
+            i = self.status.count() - 1
+        self.status.setCurrentIndex(i)
+
+
+class ShotNotesPanel(QWidget):
+    """The ShotGrid Notes on the current clip's shot, newest first, each with its status.
+    Shows the newest few; "Show all" lists the rest (the inspector scrolls)."""
+
+    statusChosen = Signal(int, str)
+    jumpRequested = Signal(int)
+    editRequested = Signal(int, str, str, str)
+    refreshRequested = Signal()
+    FIRST = 5
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        self.title = QLabel("")
+        self.title.setObjectName("Muted")
+        self.title.setWordWrap(True)
+        head.addWidget(self.title, 1)
+        self.refresh = QToolButton()
+        self.refresh.setText("Refresh")
+        self.refresh.setToolTip("Load this shot's notes from ShotGrid again")
+        self.refresh.clicked.connect(self.refreshRequested)
+        head.addWidget(self.refresh)
+        lay.addLayout(head)
+        self.rows = QVBoxLayout()
+        self.rows.setSpacing(6)
+        lay.addLayout(self.rows)
+        self.more = QPushButton()
+        self.more.clicked.connect(self._toggle_all)
+        lay.addWidget(self.more)
+        self.cards: dict[int, NoteCard] = {}
+        self.show_all = False
+        self.set_notes(None)
+
+    def set_notes(self, data: dict | None, message: str = "", frames: dict[int, int] | None = None):
+        """data is fetch_shot_notes()'s answer; None shows message instead (or hides the panel)."""
+        while self.rows.count():
+            w = self.rows.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        self.cards = {}
+        self.setVisible(bool(data) or bool(message))
+        self.refresh.setVisible(data is not None or message.startswith("Couldn't"))
+        self.more.hide()
+        if not data:
+            self.title.setText(message)
+            self._fit()
+            return
+        notes = data["notes"]
+        self.title.setText(f"ShotGrid notes on {data['entity']}   {len(notes)}")
+        for n in notes:
+            card = NoteCard(dict(n, _entity=data["entity"]), data["statuses"], (frames or {}).get(n["id"]))
+            card.statusChosen.connect(self.statusChosen)
+            card.jumpRequested.connect(self.jumpRequested)
+            card.editRequested.connect(self.editRequested)
+            card.resized.connect(self._fit)
+            self.rows.addWidget(card)
+            self.cards[n["id"]] = card
+        if not notes:
+            empty = QLabel("No review notes on this shot yet.")
+            empty.setObjectName("Muted")
+            self.rows.addWidget(empty)
+        self._apply_limit()
+
+    def _apply_limit(self):
+        for i, card in enumerate(self.cards.values()):
+            card.setVisible(self.show_all or i < self.FIRST)
+        extra = len(self.cards) - self.FIRST
+        self.more.setVisible(extra > 0)
+        self.more.setText("Show fewer" if self.show_all else f"Show all {len(self.cards)} notes")
+        self._fit()
+
+    def _fit(self):
+        """Fix this panel's height to what its notes need at its width. The inspector's scroll
+        area sizes content by minimum heights, which ignore wrapped text (NotesTree does the same)."""
+        if not self.isVisible():
+            return  # its width isn't known while hidden; showEvent fits it
+        w = max(200, self.width())
+        lay = self.layout()
+        h = self.title.heightForWidth(w - 80) if self.title.text() else 0
+        h = max(h, self.refresh.sizeHint().height()) + lay.spacing()
+        shown = [c for i, c in enumerate(self.cards.values()) if self.show_all or i < self.FIRST]
+        h += sum(c.layout().totalHeightForWidth(w) for c in shown) + self.rows.spacing() * max(0, len(shown) - 1)
+        if not self.cards and self.rows.count():
+            h += self.rows.itemAt(0).sizeHint().height()
+        if self.more.isVisibleTo(self):
+            h += lay.spacing() + self.more.sizeHint().height()
+        self.setFixedHeight(h + 2)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if e.oldSize().width() != e.size().width():
+            self._fit()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._fit()
+
+    def _toggle_all(self):
+        self.show_all = not self.show_all
+        self._apply_limit()
+
+    def set_status(self, note_id: int, code: str):
+        if note_id in self.cards:
+            self.cards[note_id].set_status(code)
+
+
+class DeptRow(QWidget):
+    """One department a note goes to: the department picker, its Kickback box, a remove button
+    (not on the first row), and, for an asset department, the group and asset pickers."""
+
+    changed = Signal()
+    removeRequested = Signal(object)
+
+    def __init__(self, box: "ComposeBox", first: bool):
+        super().__init__()
+        self.box, self.first = box, first
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self.dept = QComboBox()
+        self.dept.setToolTip("The ShotGrid note goes to the artist assigned this department's task")
+        self.dept.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.dept.setMinimumContentsLength(12)
+        self.dept.currentIndexChanged.connect(lambda _: self.dept_changed(ask=True))
+        top.addWidget(self.dept, 1)
+        self.kickback = QCheckBox("Kickback")
+        self.kickback.setToolTip("Also set this department's task (on the shot, or on the asset) to Kickback in ShotGrid")
+        self.kickback.toggled.connect(lambda _: self.changed.emit())
+        top.addWidget(self.kickback)
+        self.remove = QToolButton()
+        self.remove.setText("\u2715")
+        self.remove.setToolTip("Don't send the note to this department")
+        self.remove.setAutoRaise(True)
+        self.remove.clicked.connect(lambda: self.removeRequested.emit(self))
+        self.remove.setVisible(not first)
+        top.addWidget(self.remove)
+        lay.addLayout(top)
+
+        # Which asset an asset department's note is about: its group, then the asset
+        self.asset_row = QWidget()
+        ar = QHBoxLayout(self.asset_row)
+        ar.setContentsMargins(0, 0, 0, 0)
+        self.group = QComboBox()
+        self.group.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.group.setMinimumContentsLength(6)
+        self.group.activated.connect(self.group_chosen)
+        ar.addWidget(self.group, 2)
+        self.asset = QComboBox()
+        self.asset.setToolTip("The asset this note is about; it goes to the artist assigned that department on it")
+        self.asset.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.asset.setMinimumContentsLength(10)
+        self.asset.activated.connect(self.asset_chosen)
+        ar.addWidget(self.asset, 3)
+        self.asset_row.hide()
+        lay.addWidget(self.asset_row)
+
+    def fill(self, tasks, message: str = "", why: str = ""):
+        """The departments from fetch_tasks()'s answer: the first row starts with "Comment only"
+        and the Version's own task; another row starts on "Choose a department"."""
+        self.dept.blockSignals(True)
+        self.dept.clear()
+        if self.first:
+            self.dept.addItem(message or "Comment only (no ShotGrid note)", ComposeBox.NO_NOTE)
+            self.dept.setItemData(0, why or None, Qt.ItemDataRole.ToolTipRole)
+        else:
+            self.dept.addItem("Choose a department…", None)
+        if tasks:
+            for tid, label in skd.task_labels(tasks["tasks"]):
+                self.dept.addItem(label, tid)
+            steps = tasks.get("asset_steps") or []
+            if steps:
+                self.dept.insertSeparator(self.dept.count())
+                for step in steps:
+                    self.dept.addItem(f"{step} (asset)", step)
+                    self.dept.setItemData(self.dept.count() - 1, f"A note on one asset for its {step} artist",
+                                          Qt.ItemDataRole.ToolTipRole)
+            i = self.dept.findData(tasks.get("default")) if self.first else 0
+            self.dept.setCurrentIndex(max(i, 0))
+        self.dept.setEnabled(bool(tasks) and not self.box.sending)
+        self.dept.blockSignals(False)
+        self.dept_changed(ask=True)
+
+    def asset_step(self) -> str | None:
+        """The asset department chosen, if one is."""
+        d = self.dept.currentData()
+        return d if isinstance(d, str) else None
+
+    def task(self) -> int | None:
+        """The chosen task, or None (Comment only, no department chosen, or no asset picked yet)."""
+        if self.asset_step():
+            tid = self.asset.currentData()
+            return tid if isinstance(tid, int) else None
+        tid = self.dept.currentData()
+        return None if tid in (None, ComposeBox.NO_NOTE) else tid
+
+    def pending(self) -> bool:
+        """A department that can't be sent yet: a row with no department, or an asset department
+        with no asset."""
+        return self.task() is None and (not self.first or self.asset_step() is not None)
+
+    def dept_changed(self, ask: bool):
+        """Show the asset pickers for an asset department; ask means fetch the assets if they
+        aren't here (again, after a failure)."""
+        step = self.asset_step()
+        self.asset_row.setVisible(step is not None)
+        box = self.box
+        if step is not None:
+            if box.assets is None:
+                if ask:
+                    box.assets_message = ""
+                    box.assetsWanted.emit()
+                self._message(box.assets_message or "Loading assets from ShotGrid…")
+            else:
+                self._fill_groups(step)
+        if self.task() is None:
+            self.kickback.setChecked(False)
+        self.changed.emit()
+
+    def _message(self, text: str):
+        for b in (self.group, self.asset):
+            b.clear()
+        self.group.addItem(text)
+        self.group.setToolTip(text)
+        self.group.setEnabled(False)
+        self.asset.setEnabled(False)
+
+    def _fill_groups(self, step: str):
+        box = self.box
+        groups = skd.asset_groups(box.assets["assets"], step)
+        self.group.clear()
+        self.group.setToolTip("The asset's group (its folder in the pipeline)")
+        if not groups:
+            self._message(f"No assets have a {step} task")
+            return
+        self.group.addItems(groups)
+        last = box.last_group.get(step)
+        pick = last if last in groups else groups[0]
+        self.group.setCurrentIndex(groups.index(pick))
+        self.group.setEnabled(not box.sending)
+        self._fill_assets(step)
+
+    def _fill_assets(self, step: str):
+        box = self.box
+        self.asset.clear()
+        choices = skd.asset_choices(box.assets["assets"], step, self.group.currentText())
+        for tid, label in choices:
+            self.asset.addItem(label, tid)
+        i = self.asset.findData(box.last_asset.get(step))
+        self.asset.setCurrentIndex(i if i >= 0 else 0)
+        self.asset.setEnabled(bool(choices) and not box.sending)
+
+    def group_chosen(self, _=None):
+        step = self.asset_step()
+        if step and self.box.assets is not None:
+            self.box.last_group[step] = self.group.currentText()
+            self._fill_assets(step)
+            self.changed.emit()
+
+    def asset_chosen(self, _=None):
+        step = self.asset_step()
+        if step and isinstance(self.asset.currentData(), int):
+            self.box.last_asset[step] = self.asset.currentData()
+        self.changed.emit()
+
+    def set_sending(self, on: bool):
+        self.dept.setEnabled(not on and self.dept.count() > 1)
+        if self.asset_step() and self.box.assets is not None:
+            self.group.setEnabled(not on and self.group.count() > 0)
+            self.asset.setEnabled(not on and self.asset.count() > 0)
+        self.remove.setEnabled(not on)
+
+
 class ComposeBox(QWidget):
-    addRequested = Signal(str)
+    """Write a comment and, on a ShotGrid Version, send it as one note to one or more departments'
+    artists.
+
+    addRequested(text, note) asks the window to add the comment; note is None for a comment
+    only, else {"departments": [{"task": task id, "kickback": bool}], "priority": code}. The
+    text stays in the box until the window calls done(), so a note that fails to send isn't lost.
+
+    Each department is a DeptRow; "+ Department" adds another (the first one names the note).
+    The asset departments (Modeling, Rigging, Shading) are listed with the shot's; choosing one
+    shows a group and an asset picker, and the note goes to that asset's task. The assets are
+    asked for (assetsWanted) the first time one is chosen, and given with set_assets().
+    """
+
+    addRequested = Signal(str, object)
+    assetsWanted = Signal()
+    NO_NOTE = -1  # the first department picker's "Comment only" entry
+    MAX_DEPARTMENTS = 8
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -614,15 +1046,139 @@ class ComposeBox(QWidget):
         self.text.setFixedHeight(64)
         self.text.installEventFilter(self)
         lay.addWidget(self.text)
+
+        self.sending = False
+        self.tasks = None                      # fetch_tasks()'s answer for the clip
+        self.assets: dict | None = None        # fetch_assets()'s answer, once loaded
+        self.assets_message = ""
+        self.last_group: dict[str, str] = {}   # asset department -> the group last chosen
+        self.last_asset: dict[str, int] = {}   # asset department -> the asset task last chosen
+        self.rows_lay = QVBoxLayout()
+        self.rows_lay.setSpacing(6)
+        lay.addLayout(self.rows_lay)
+        self.rows: list[DeptRow] = []
+        self._add_row()
+
         row = QHBoxLayout()
+        self.priority = skd.DEFAULT_PRIORITY
+        self.priority_btn = QPushButton()
+        self.priority_btn.setToolTip("The ShotGrid note's priority")
+        pm = QMenu(self.priority_btn)
+        for code, label in skd.PRIORITIES:
+            pm.addAction(label, lambda c=code: self.set_priority(c))
+        self.priority_btn.setMenu(pm)
+        self.set_priority(self.priority)
+        row.addWidget(self.priority_btn)
+        self.more = QPushButton("+ Department")
+        self.more.setToolTip("Send the same note to another department too (on the shot or an asset)")
+        self.more.clicked.connect(lambda: self._add_row().fill(self.tasks))
+        row.addWidget(self.more)
         row.addStretch(1)
         self.add = QPushButton("Add comment")
         self.add.clicked.connect(self._submit)
         row.addWidget(self.add)
         lay.addLayout(row)
+        self.set_tasks(None)
+
+    # the first department's widgets, by their old names
+    dept = property(lambda self: self.rows[0].dept)
+    group = property(lambda self: self.rows[0].group)
+    asset = property(lambda self: self.rows[0].asset)
+    asset_row = property(lambda self: self.rows[0].asset_row)
+    kickback = property(lambda self: self.rows[0].kickback)
+
+    def _add_row(self) -> DeptRow:
+        r = DeptRow(self, first=not self.rows)
+        r.changed.connect(self._row_changed)
+        r.removeRequested.connect(self._remove_row)
+        self.rows.append(r)
+        self.rows_lay.addWidget(r)
+        return r
+
+    def _remove_row(self, r: DeptRow):
+        if r.first or r not in self.rows:
+            return
+        self.rows.remove(r)
+        r.hide()
+        r.deleteLater()
+        self._update()
+
+    def _clear_extra(self):
+        for r in self.rows[1:]:
+            self._remove_row(r)
+
+    def _row_changed(self):
+        # "Comment only" on the first row means no note, so no other departments either
+        if self.rows and self.rows[0].task() is None and self.rows[0].asset_step() is None:
+            self._clear_extra()
+        self._update()
 
     def set_frame(self, frame: int):
         self.text.setPlaceholderText(f"Comment on frame {frame + 1}  (\u2318/Ctrl+Enter)")
+
+    def set_priority(self, code: str):
+        self.priority = code
+        self.priority_btn.setText(skd.PRIORITY_LABELS[code])
+
+    def set_tasks(self, tasks, message: str = "", why: str = ""):
+        """Fill the department picker from fetch_tasks()'s answer, selecting the Version's own
+        task, with just the one department. With no tasks, it offers a comment only; message
+        says why (not a ShotGrid Version, still loading, or ShotGrid failed, with the details in why)."""
+        self.tasks = tasks
+        self._clear_extra()
+        self.rows[0].fill(tasks, message, why)
+
+    def set_assets(self, assets: dict | None, message: str = ""):
+        """Give the assets for the asset departments (fetch_assets()'s answer), or None with a
+        message saying why there aren't any yet."""
+        self.assets, self.assets_message = assets, message
+        for r in self.rows:
+            r.dept_changed(ask=False)
+
+    def asset_step(self) -> str | None:
+        return self.rows[0].asset_step()
+
+    def task(self) -> int | None:
+        """The first department's task (None: a comment only, or no asset picked yet)."""
+        return self.rows[0].task()
+
+    def departments(self) -> list[dict]:
+        """[{"task", "kickback"}] for every department chosen, each task once."""
+        out = {}
+        for r in self.rows:
+            tid = r.task()
+            if tid is not None:
+                out[tid] = out.get(tid, False) or r.kickback.isChecked()
+        return [{"task": t, "kickback": k} for t, k in out.items()]
+
+    def _update(self):
+        to_sg = self.task() is not None
+        pending = any(r.pending() for r in self.rows)
+        self.priority_btn.setEnabled(to_sg and not self.sending)
+        for r in self.rows:
+            r.kickback.setEnabled(r.task() is not None and not self.sending)
+        self.more.setVisible(bool(self.tasks))
+        self.more.setEnabled(to_sg and not self.sending and len(self.rows) < self.MAX_DEPARTMENTS)
+        # a department with no choice yet can't send, and isn't a comment only either
+        self.add.setEnabled(not self.sending and not pending)
+        n = len(self.departments())
+        self.add.setText("Sending…" if self.sending else f"Send note to {n}" if n > 1 else "Send note" if to_sg
+                         else "Add comment")
+
+    def set_sending(self, on: bool):
+        self.sending = on
+        self.text.setReadOnly(on)
+        for r in self.rows:
+            r.set_sending(on)
+        self._update()
+
+    def done(self):
+        """The comment was added: clear the text, the extra departments and the Kickback box
+        (none of it is sticky)."""
+        self.set_sending(False)
+        self.text.clear()
+        self._clear_extra()
+        self.kickback.setChecked(False)
 
     def eventFilter(self, obj, e):
         if obj is self.text and e.type() == e.Type.KeyPress and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) \
@@ -633,9 +1189,10 @@ class ComposeBox(QWidget):
 
     def _submit(self):
         t = self.text.toPlainText().strip()
-        if t:
-            self.addRequested.emit(t)
-            self.text.clear()
+        if not t or self.sending or any(r.pending() for r in self.rows):
+            return
+        depts = self.departments()
+        self.addRequested.emit(t, {"departments": depts, "priority": self.priority} if depts else None)
 
 
 # ---------------------------------------------------------------- preferences

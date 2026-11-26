@@ -108,6 +108,53 @@ Layers                         Comments
 
 Playlists saved by earlier versions stored every stroke separately. Opening one converts them: on each frame, consecutive strokes by the same person with the same blend mode become one layer. Save to keep the result. Earlier versions of the app can't open a converted playlist, so update everyone's app.
 
+## Notes and ShotGrid
+
+The inspector's **Notes** section, on a clip opened with SKD Open Playlist, lists the ShotGrid
+Notes on the clip's shot that aren't Closed, newest first (the pipeline's automatic "published"
+notes are left out too). A note you close stays, greyed, until Refresh. Each shows who wrote it, when, its priority, its text and who it's for, with its status,
+which you can change right there. A note written in BlendSketch has a Frame button that jumps to
+its frame. **Refresh** loads them again. Below, **On this frame** lists the frame's comments.
+Existing comments are never sent anywhere; only a comment you send does.
+
+The comment box can send a new comment to ShotGrid as a Note. Under the text:
+
+- **Department** lists the tasks on the Version's shot with whoever is assigned each
+  ("Lighting — Payson Dolbin"; a department with several tasks names each one). It starts on
+  the department the Version was made for. Pick "Comment only" to keep it in BlendSketch.
+  Below the shot's departments are the asset departments, **Modeling, Rigging and Shading
+  (asset)**: picking one shows a group and an asset picker. The groups are the asset folders
+  (Shop, Exterior, Apartment, ...); it starts on the group you last used.
+  The asset list shows each asset's artist for that department. The Note goes to that task,
+  is about the asset (linked to it and the Version, "Payson's Note on Mailbox"), and still
+  shows in this shot's Notes list.
+- **Priority** sets the Note's priority: Priority 1, Priority 2 (the default), Priority 3 or CBB.
+- **Kickback** also sets that task's status to Kickback. It clears after each note.
+- **+ Department** sends the same note to another department too, on the shot or an asset;
+  each has its own Kickback box and an ✕ to drop it. It's one Note with every task on it,
+  addressed to all their artists and linked to the shot and the assets. A Note has one status,
+  one priority and one Pipeline Step, so those are shared (the Step is the first department's).
+  Extra departments clear after each note.
+
+"Send note" creates the Note, then adds the comment, which shows who it went to. The Note is
+addressed to the task's assignees and linked to the shot, the Version and the task, with
+ShotGrid's default subject ("Payson's Note on A_140") and the frame number in the text. If
+ShotGrid can't be reached, the text stays in the box and you can add it as a comment only.
+Deleting or undoing a comment doesn't remove a Note already sent.
+
+**Who you are to ShotGrid.** Sending a note, changing a note's status and editing a note are
+done *as you*: your Linux login is your BYU ID, which is the start of your ShotGrid login
+(`pdolbin` → `pdolbin@byu.edu…`), and the pipeline's script acts as that user, so your own
+ShotGrid permissions apply. Whatever your role can't do there, it can't do here either, and
+ShotGrid's refusal is shown. The name in Preferences is only the name on your drawings and
+comments; it never changes who you are to ShotGrid. If your login matches no ShotGrid user,
+notes are still sent by the pipeline's script (with your name in the text), but you can't
+edit notes or change their status.
+
+**Editing a note.** Edit on a note's card changes its text and priority. A note sent from
+BlendSketch keeps its "(frame 12 of …, from BlendSketch)" line. If someone changed the note in
+ShotGrid after you loaded it, nothing is saved; Refresh and edit it again.
+
 ## Shortcuts
 
 | Key | Action | Key | Action |
@@ -134,6 +181,7 @@ blendsketch/
   strokes.py    stroke rendering, blend modes, smudge
   media.py      PyAV decoding thread, frame cache, audio playback and clock
   playlist.py   file format, merging, path resolution
+  skd.py        SKD Open Playlist and ShotGrid notes; sg_helper.py talks to ShotGrid
   timeline.py   scrub bar
   widgets.py    blend, color (RGB/HSV/HSL/CMYK sliders, recent colors) and brush controls
   panels.py     playlist, authors, this frame, comments, preferences
