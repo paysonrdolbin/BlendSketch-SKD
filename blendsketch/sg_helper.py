@@ -6,6 +6,7 @@ pipeline's interpreter, which can import `env_sg` (the gitignored credentials) a
 
     python -I sg_helper.py <pipeline src> playlists
     python -I sg_helper.py <pipeline src> versions <playlist id>
+    python -I sg_helper.py <pipeline src> entity_versions <version id>   (the shot's or asset's other Versions)
     python -I sg_helper.py <pipeline src> tasks <version id>
     python -I sg_helper.py <pipeline src> assets        (the assets an asset department's note can be about)
     python -I sg_helper.py <pipeline src> note          (the request as JSON on stdin)
@@ -72,29 +73,43 @@ def versions(sg, project, playlist_id: int):
     links = sg.find("PlaylistVersionConnection", [["playlist", "is", {"type": "Playlist", "id": playlist_id}]],
                     ["version", "sg_sort_order"], order=[{"field_name": "sg_sort_order", "direction": "asc"}])
     ids = [link["version"]["id"] for link in links if link["version"]]
-    found = {v["id"]: v for v in sg.find(
-        "Version", [["id", "in", ids]] if ids else [["id", "is", 0]],
-        ["code", "entity", "user", "sg_task", "description", "sg_path_to_frames", "sg_path_to_movie",
-         "sg_uploaded_movie", "created_at"])}
-    out = []
-    for vid in ids:
-        v = found.get(vid)
-        if v is None:
-            continue
-        movie = v["sg_uploaded_movie"]
-        out.append({
-            "id": vid,
-            "code": v["code"] or f"Version {vid}",
-            "shot": (v["entity"] or {}).get("name"),
-            "artist": (v["user"] or {}).get("name"),
-            "task": (v["sg_task"] or {}).get("name"),
-            "description": v["description"],
-            "paths": [p for p in (v["sg_path_to_movie"], v["sg_path_to_frames"]) if p],
-            "movie": {"name": movie.get("name"), "url": movie.get("url"), "id": movie.get("id")}
-                     if isinstance(movie, dict) and movie.get("url") else None,
-            "created": _iso(v["created_at"]),
-        })
+    found = {v["id"]: v for v in sg.find("Version", [["id", "in", ids]] if ids else [["id", "is", 0]], VERSION_FIELDS)}
+    out = [_version_row(found[vid]) for vid in ids if vid in found]
     return {"playlist": {"id": pl["id"], "code": pl["code"] or ""}, "versions": out}
+
+
+VERSION_FIELDS = ["code", "entity", "user", "sg_task", "description", "sg_path_to_frames", "sg_path_to_movie",
+                  "sg_uploaded_movie", "created_at"]
+MAX_VERSIONS = 200
+
+
+def _version_row(v) -> dict:
+    """What the app needs about a Version: its name, who made it, and where its footage is."""
+    movie = v["sg_uploaded_movie"]
+    return {
+        "id": v["id"],
+        "code": v["code"] or f"Version {v['id']}",
+        "shot": (v["entity"] or {}).get("name"),
+        "artist": (v["user"] or {}).get("name"),
+        "task": (v["sg_task"] or {}).get("name"),
+        "description": v["description"],
+        "paths": [p for p in (v["sg_path_to_movie"], v["sg_path_to_frames"]) if p],
+        "movie": {"name": movie.get("name"), "url": movie.get("url"), "id": movie.get("id")}
+                 if isinstance(movie, dict) and movie.get("url") else None,
+        "created": _iso(v["created_at"]),
+    }
+
+
+def entity_versions(sg, project, version_id: int):
+    """Every Version of the Version's shot or asset (it included), newest first, each with its
+    department, for comparing one against another."""
+    v = _version(sg, project, version_id)
+    rows = sg.find("Version", [["project", "is", project], ["entity", "is", _ref(v["entity"])]],
+                   VERSION_FIELDS + ["sg_task.Task.step"],
+                   order=[{"field_name": "created_at", "direction": "desc"}], limit=MAX_VERSIONS)
+    out = [dict(_version_row(r), step=(r.get("sg_task.Task.step") or {}).get("name") or "") for r in rows]
+    return {"version": version_id, "entity": v["entity"].get("name"), "entity_type": v["entity"]["type"],
+            "versions": out}
 
 
 # ---------------------------------------------------------------- review notes
@@ -223,8 +238,9 @@ def note(sg, project, req: dict, sudo=None):
     """Create one review Note on a Version for one or more departments, addressed to whoever is
     assigned each chosen task.
 
-    req: {"version", "departments": [{"task", "kickback"}], "text", "frame", "author", "priority", "as"}
-    (or one "task" and "kickback"). "as" is the reviewer's BYU ID: the Note is created as them
+    req: {"version", "departments": [{"task", "kickback"}], "text", "frame", "author", "priority", "as",
+    "playlist"} (or one "task" and "kickback"). The text ends with a line naming the frame, the
+    Version and the review playlist: "(frame 12 of A_140_v025, playlist Dailies 11-25, from BlendSketch)". "as" is the reviewer's BYU ID: the Note is created as them
     (sudo), so it's theirs in ShotGrid; without it, or when it's no one, the script creates it. Each task has to be on the Version's own shot, or be an asset
     department's (ASSET_STEPS) task on an asset; the note is then also about that asset, linked to
     it. The Note links the shot and/or assets, then the Version, and lists every task; its subject
@@ -260,6 +276,10 @@ def note(sg, project, req: dict, sudo=None):
     user = user_for(sg, req["as"]) if req.get("as") else find_user(sg, author)
     frame = req.get("frame")
     sign = f"frame {frame} of {v['code']}" if frame is not None else v["code"]
+    # no parentheses or line breaks: the line has to stay one "(... from BlendSketch)" to be found again
+    playlist = " ".join(re.sub(r"[()]", "", str(req.get("playlist") or "")).split())
+    if playlist:
+        sign = f"{sign}, playlist {playlist}"
     if user is None and author:
         sign = f"{author}, {sign}"
     # the shot first (ShotGrid's own subject names the first link), then the assets
@@ -395,6 +415,8 @@ def main(argv, stdin=None):
         return playlists(sg, project)
     if cmd == "versions":
         return versions(sg, project, int(rest[0]))
+    if cmd == "entity_versions":
+        return entity_versions(sg, project, int(rest[0]))
     if cmd == "tasks":
         return tasks(sg, project, int(rest[0]))
     if cmd == "assets":

@@ -108,11 +108,37 @@ Layers                         Comments
 
 Playlists saved by earlier versions stored every stroke separately. Opening one converts them: on each frame, consecutive strokes by the same person with the same blend mode become one layer. Save to keep the result. Earlier versions of the app can't open a converted playlist, so update everyone's app.
 
+## Refreshing an SKD playlist
+
+A playlist opened with SKD Open Playlist has a refresh button next to its name (or File ▸
+Refresh Playlist from ShotGrid, ⇧⌘/Ctrl+Shift+R). It reads the ShotGrid playlist again: Versions
+added since you opened it become clips (their footage found or downloaded as when opening), the
+clips follow ShotGrid's order, and the clip list is saved so everyone gets the same clips. You stay
+on your clip and frame. Notes are untouched, and a clip whose Version was taken off the playlist
+stays, after the rest, so its notes aren't lost. Refreshing saves the playlist, including any
+unsaved drawing of yours.
+
+## Comparing versions
+
+The compare button in the transport bar (or View ▸ Compare Versions…, C) compares the clip
+with another version of it. For a clip from SKD Open Playlist it lists every other Version of
+the clip's shot or asset in ShotGrid, newest first, with its department, artist and date;
+picking one gets its footage (from disk, or downloaded into the shared cache) and shows it with
+the clip. Any clip can also be compared with another clip in the playlist or a file.
+
+- **Wipe** (the default) shows the other version right of a line across the frame. Drag the
+  line's handle to move it.
+- **Side by Side** shows the other version beside the clip, the same size.
+
+The two play, step and scrub together, frame for frame (a shorter version holds its last frame).
+Zoom and pan apply to both. You still draw and comment on the current clip only. A name tag
+marks each side. View ▸ Stop Comparing, or moving to another clip, ends it.
+
 ## Notes and ShotGrid
 
 The inspector's **Notes** section, on a clip opened with SKD Open Playlist, lists the ShotGrid
 Notes on the clip's shot that aren't Closed, newest first (the pipeline's automatic "published"
-notes are left out too). A note you close stays, greyed, until Refresh. Each shows who wrote it, when, its priority, its text and who it's for, with its status,
+notes are left out too). A note you close stays, greyed, until Refresh. Each shows who wrote it, when, its text and who it's for, with its priority and status,
 which you can change right there. A note written in BlendSketch has a Frame button that jumps to
 its frame. **Refresh** loads them again. Below, **On this frame** lists the frame's comments.
 Existing comments are never sent anywhere; only a comment you send does.
@@ -138,11 +164,12 @@ The comment box can send a new comment to ShotGrid as a Note. Under the text:
 
 "Send note" creates the Note, then adds the comment, which shows who it went to. The Note is
 addressed to the task's assignees and linked to the shot, the Version and the task, with
-ShotGrid's default subject ("Payson's Note on A_140") and the frame number in the text. If
+ShotGrid's default subject ("Payson's Note on A_140") and a last line naming the frame, the
+Version and the playlist it was written in: "(frame 12 of A_140_v025, playlist Dailies 11-25, from BlendSketch)". If
 ShotGrid can't be reached, the text stays in the box and you can add it as a comment only.
 Deleting or undoing a comment doesn't remove a Note already sent.
 
-**Who you are to ShotGrid.** Sending a note, changing a note's status and editing a note are
+**Who you are to ShotGrid.** Sending a note, changing a note's status or priority and editing a note are
 done *as you*: your Linux login is your BYU ID, which is the start of your ShotGrid login
 (`pdolbin` → `pdolbin@byu.edu…`), and the pipeline's script acts as that user, so your own
 ShotGrid permissions apply. Whatever your role can't do there, it can't do here either, and
@@ -151,8 +178,8 @@ comments; it never changes who you are to ShotGrid. If your login matches no Sho
 notes are still sent by the pipeline's script (with your name in the text), but you can't
 edit notes or change their status.
 
-**Editing a note.** Edit on a note's card changes its text and priority. A note sent from
-BlendSketch keeps its "(frame 12 of …, from BlendSketch)" line. If someone changed the note in
+**Editing a note.** Edit on a note's card changes its text; the priority picker on the card
+changes its priority straight away. A note sent from BlendSketch keeps its "(frame 12 of …, from BlendSketch)" line. If someone changed the note in
 ShotGrid after you loaded it, nothing is saved; Refresh and edit it again.
 
 ## Shortcuts
@@ -166,7 +193,8 @@ ShotGrid after you loaded it, nothing is saved; Refresh and edit it again.
 | H | Show / hide marks | Home / End | First / last frame |
 | F, ⌘/Ctrl+1 | Fit, actual pixels | M | Mute |
 | ⌘/Ctrl+Z, ⇧⌘/Ctrl+Shift+Z | Undo, redo | ⌘/Ctrl+E | Export frame with marks |
-| ⌘/Ctrl+S | Save | | |
+| ⌘/Ctrl+S | Save | C | Compare versions |
+| ⇧⌘/Ctrl+Shift+R | Refresh the SKD playlist from ShotGrid | | |
 
 Scroll wheel or pinch zooms; trackpad scroll or middle-drag pans. Shift constrains lines to 45° and shapes to squares and circles.
 

@@ -190,6 +190,14 @@ def test_a_failed_kickback_still_reports_the_sent_note():
     assert out["id"] == 25200 and not out["kickback"] and "CRUD ERROR" in out["kickback_error"]
 
 
+def test_the_note_names_the_review_playlist():
+    sg = FakeSG()
+    sg_helper.note(sg, PROJECT, req(playlist="Dailies (11/25)\nLighting"))
+    content = sg.created[0][1]["content"]
+    assert content.endswith("\n\n(frame 12 of A_140_v025_lighting, playlist Dailies 11/25 Lighting, from BlendSketch)")
+    assert skd.note_text({"content": content}) == "Rim light is too hot", "still recognized as BlendSketch's line"
+
+
 def test_unknown_reviewer_is_named_in_the_note_instead():
     sg = FakeSG()
     sg_helper.note(sg, PROJECT, req(author="guest reviewer"))
@@ -233,7 +241,7 @@ def test_send_note_passes_the_request_to_the_helper(monkeypatch):
     skd.send_note(38352, [{"task": 55320, "kickback": True}, {"task": 70001}], "hi", 12, "Payson", "cb", as_id="pdolbin")
     assert seen == {"args": ("note",), "stdin": {
         "version": 38352, "departments": [{"task": 55320, "kickback": True}, {"task": 70001, "kickback": False}],
-        "text": "hi", "frame": 12, "author": "Payson", "priority": "cb", "as": "pdolbin"}}
+        "text": "hi", "frame": 12, "author": "Payson", "priority": "cb", "as": "pdolbin", "playlist": ""}}
     with pytest.raises(skd.SKDError):
         skd.send_note(38352, [{"task": 55320}], "hi", 12, "pdolbin", "urgent")
 
@@ -395,3 +403,65 @@ def test_a_note_refuses_too_many_departments_or_none():
             sg_helper.note(FakeSG(), PROJECT, req(departments=depts))
     with pytest.raises(LookupError):
         sg_helper.note(FakeSG(), PROJECT, req(departments=[{"task": 55320}, {"task": 60000}]))
+
+
+# ---------------------------------------------------------------- comparing versions
+
+def _version(vid, code, created, task=None, step=None, entity=SHOT, user=SHINNAE):
+    return {"type": "Version", "id": vid, "code": code, "entity": entity, "user": user,
+            "sg_task": task, "description": None, "sg_path_to_frames": None, "sg_path_to_movie": f"/x/{code}.mov",
+            "sg_uploaded_movie": None, "created_at": created, "sg_task.Task.step": step}
+
+
+def test_entity_versions_lists_the_shots_versions_newest_first():
+    import datetime as dt
+    sg = FakeSG()
+    rows = [_version(38352, "A_140_v025_lighting", dt.datetime(2026, 11, 20), step=STEP_LGT),
+            _version(38001, "A_140_v023_lighting", dt.datetime(2026, 11, 2), step=STEP_LGT),
+            _version(37000, "A_140_anim_v004", dt.datetime(2026, 10, 1), user=PAYSON)]
+    seen = {}
+
+    def find(entity, filters, fields, **kw):
+        seen.update(entity=entity, filters=filters, fields=fields, kw=kw)
+        return rows
+    sg.find = find
+    out = sg_helper.entity_versions(sg, PROJECT, 38352)
+    assert seen["entity"] == "Version" and ["entity", "is", {"type": "Shot", "id": 7841}] in seen["filters"]
+    assert seen["kw"]["order"] == [{"field_name": "created_at", "direction": "desc"}]
+    assert out["entity"] == "A_140" and out["entity_type"] == "Shot" and out["version"] == 38352
+    assert [(v["id"], v["step"], v["artist"]) for v in out["versions"]] == [
+        (38352, "Lighting", "Shinnae Lee"), (38001, "Lighting", "Shinnae Lee"), (37000, "", "Payson Dolbin")]
+    assert out["versions"][1]["paths"] == ["/x/A_140_v023_lighting.mov"]
+
+
+def test_compare_choices_leave_out_the_current_version():
+    this_year = __import__("datetime").date.today().year
+    data = {"version": 38352, "entity": "A_140", "versions": [
+        {"id": 38352, "code": "A_140_v025_lighting", "step": "Lighting", "artist": "Shinnae Lee", "created": f"{this_year}-11-20T10:00:00"},
+        {"id": 38001, "code": "A_140_v023_lighting", "step": "Lighting", "artist": "Shinnae Lee", "created": f"{this_year}-11-02T10:00:00"},
+        {"id": 37000, "code": "A_140_v004", "step": "Animation", "artist": "", "created": "2024-10-01T10:00:00"},
+    ]}
+    assert [label for _, label in skd.compare_choices(data)] == [
+        "A_140_v023_lighting · Shinnae Lee · Nov 2", "A_140_v004 · Animation · Oct 1, 2024"]
+
+
+def test_sg_playlist_id_only_for_playlists_opened_from_shotgrid():
+    class P:
+        def __init__(self, pid):
+            self.data = {"id": pid}
+    assert skd.sg_playlist_id(P("sg_playlist_4812")) == 4812
+    assert skd.sg_playlist_id(P("3f2a9c1e")) is None
+
+
+def test_footage_prefers_disk_then_the_cached_upload(tmp_path, monkeypatch):
+    disk = tmp_path / "A_140_v023.mov"
+    disk.write_bytes(b"x")
+    assert skd.footage({"id": 1, "code": "v", "paths": [str(disk)]}, "v", lambda *a: None, lambda: False) == str(disk)
+    monkeypatch.setattr(skd, "MEDIA_CACHE", str(tmp_path / "cache"))
+    got = []
+    monkeypatch.setattr(skd, "download", lambda url, dest, progress, cancelled: got.append((url, dest)) or True)
+    v = {"id": 2, "code": "v2", "paths": [], "movie": {"name": "v2.mp4", "url": "https://sg/v2"}}
+    assert skd.footage(v, "v2", lambda *a: None, lambda: False) == str(tmp_path / "cache" / "2" / "v2.mp4")
+    assert got == [("https://sg/v2", str(tmp_path / "cache" / "2" / "v2.mp4"))]
+    with pytest.raises(skd.SKDError):
+        skd.footage({"id": 3, "code": "v3", "paths": [], "movie": None}, "v3", lambda *a: None, lambda: False)

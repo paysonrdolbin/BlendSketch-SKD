@@ -14,7 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.environ["BLENDSKETCH_SETTINGS"] = os.path.join(tempfile.mkdtemp(), "prefs.ini")
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QPointF, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from blendsketch.app import App, STYLE, checkbox_style  # noqa: E402
@@ -498,7 +498,8 @@ def main():
     skd.fetch_shot_notes = lambda vid: shot
     statuses = []
     skd.set_note_status = lambda vid, nid, st: statuses.append((vid, nid, st)) or {"id": nid, "status": st}
-    skd.send_note = lambda *a: sent.append(a) or {"id": 900, "step": "Animation", "task": "Final Animation",
+    sent_playlists = []
+    skd.send_note = lambda *a, playlist=None: sent.append(a) or sent_playlists.append(playlist) or {"id": 900, "step": "Animation", "task": "Final Animation",
                                                   "to": ["Helen Seaman"], "priority": a[5], "kickback": a[1][0]["kickback"]}
     iid = win.cur
     win.pl.item(iid)["sg"] = {"version_id": 77, "code": "A_140_v025_lighting", "shot": "A_140", "artist": "Shinnae Lee"}
@@ -526,6 +527,9 @@ def main():
     assert card.editor is not None and card.edit_text.toPlainText() == "Better contact on the toss"
     win.show()
     pump(0.3)
+    card_h = card.layout().totalHeightForWidth(sn.width())
+    assert card_h >= card.editor.sizeHint().height() + card.text.sizeHint().height() and sn.height() >= card_h, \
+        "the panel grows to fit the editor, not squashing it"
     sn.grab().save(os.path.join(SHOTS, "9_edit_note.png"))
     card.edit_text.setPlainText("Better contact on the toss, frames 10-14")
     card._save()
@@ -534,12 +538,25 @@ def main():
     assert card.editor is not None and card.edit_save.isEnabled(), "still editing after a refusal"
     skd.edit_note = lambda vid, nid, text, prio, was: edits.append((vid, nid, text, prio, was)) or {
         "id": nid, "content": text, "priority": prio}
-    card.edit_priority.setCurrentIndex(card.edit_priority.findData("1"))
     card._save()
-    assert wait_for(lambda: edits) and edits[0] == (77, 50, "Better contact on the toss, frames 10-14", "1",
+    assert wait_for(lambda: edits) and edits[0] == (77, 50, "Better contact on the toss, frames 10-14", "2",
                                                     "Better contact on the toss"), edits
     assert wait_for(lambda: sn.cards.get(50) is not card) and sn.cards[50].editor is None
-    assert shot["notes"][0]["content"] == "Better contact on the toss, frames 10-14" and shot["notes"][0]["priority"] == "1"
+    assert shot["notes"][0]["content"] == "Better contact on the toss, frames 10-14"
+    # the priority is picked on the card and saved straight away, keeping the text
+    card = sn.cards[50]
+    assert card.priority.currentData() == "2"
+    card.priority.setCurrentIndex(card.priority.findData("1"))
+    card.priorityChosen.emit(50, "1")
+    assert wait_for(lambda: len(edits) == 2) and edits[1] == (77, 50, "Better contact on the toss, frames 10-14", "1",
+                                                              "Better contact on the toss, frames 10-14"), edits
+    assert shot["notes"][0]["priority"] == "1"
+    skd.edit_note = refuse
+    warned.clear()
+    card.priority.setCurrentIndex(card.priority.findData("cb"))
+    card.priorityChosen.emit(50, "cb")
+    assert wait_for(lambda: warned) and card.priority.currentData() == "1" and shot["notes"][0]["priority"] == "1", \
+        "a refused priority change is put back"
     sn.cards[50].start_edit()
     sn.cards[50].stop_edit()
     assert sn.cards[50].editor is None and sn.cards[50].text.isVisibleTo(sn.cards[50])
@@ -552,6 +569,7 @@ def main():
     assert wait_for(lambda: not cb.sending), "sends in the background"
     assert sent == [(77, [{"task": 1, "kickback": True}], "Arc on the hand is popping", win.player.frame + 1,
                      prefs.author, "1")], sent
+    assert sent_playlists == [win.pl.name], "the playlist is named in the note"
     c = next(c for c in Playlist.live(win._item()["comments"]) if c["text"] == "Arc on the hand is popping")
     assert c["sg_note"] == {"id": 900, "step": "Animation", "task": "Final Animation", "to": ["Helen Seaman"],
                             "priority": "1", "kickback": True}
@@ -571,7 +589,7 @@ def main():
     pump(0.5)
     win.grab().save(os.path.join(SHOTS, "6_sg_note.png"))
 
-    def fail(*a):
+    def fail(*a, **kw):
         raise skd.SKDError("ShotGrid: Fault: no permission")
     skd.send_note = fail
     from PySide6.QtWidgets import QMessageBox
@@ -591,7 +609,7 @@ def main():
         {"id": 13094, "name": "Mr. Yoon", "group": "Character", "type": "Character", "tasks": [
             {"id": 70006, "name": "Shading", "step": "Shading", "assignees": ["Payson Dolbin"], "status": "ip"}]}]}
     skd.fetch_assets = lambda: assets_asked.append(1) or assets
-    skd.send_note = lambda *a: sent.append(a) or {"id": 901, "step": "Shading", "task": "Shading", "to": ["Hanna Song"],
+    skd.send_note = lambda *a, **kw: sent.append(a) or {"id": 901, "step": "Shading", "task": "Shading", "to": ["Hanna Song"],
                                                   "priority": a[5], "kickback": a[1][0]["kickback"], "asset": "Mailbox"}
     cb.dept.setCurrentIndex(cb.dept.findData("Shading"))
     assert cb.asset_row.isVisible()
@@ -619,7 +637,7 @@ def main():
     win.dirty = False
 
     # one note to several departments: a shot department and an asset department, kickback on one
-    skd.send_note = lambda *a: sent.append(a) or {"id": 902, "priority": a[5], "departments": [
+    skd.send_note = lambda *a, **kw: sent.append(a) or {"id": 902, "priority": a[5], "departments": [
         {"task": "Final Lighting", "step": "Lighting", "to": ["Shinnae Lee"], "kickback": False},
         {"task": "Shading", "step": "Shading", "to": ["Hanna Song"], "kickback": True, "asset": "Mailbox"}]}
     cb.dept.setCurrentIndex(cb.dept.findData(2))
@@ -659,6 +677,83 @@ def main():
     cb.text.setPlainText("This one fails")
     cb._submit()
     assert len(Playlist.live(win._item()["comments"])) == n + 3, "comment only doesn't touch ShotGrid"
+    win.dirty = False
+
+    # --- Refresh Playlist: Versions added to the ShotGrid playlist since it was opened come in
+    from blendsketch.media import probe
+    skd.REVIEW_DIR = tempfile.mkdtemp()
+    skd.fetch_shot_notes = lambda vid: {"version": vid, "entity": "A_140", "statuses": [["opn", "Open"]], "notes": []}
+    skd.fetch_tasks = lambda vid: {"version": vid, "code": "x", "entity": "A_140", "default": None, "tasks": [],
+                                   "asset_steps": []}
+    a_mov, b_mov = os.path.join(FOOT, "shot010_v003.mov"), os.path.join(FOOT, "edit_ref.mp4")
+
+    def sg_version(vid, code, path):
+        return {"id": vid, "code": code, "shot": "A_140", "artist": "Shinnae Lee", "task": "Lighting",
+                "step": "Lighting", "paths": [path], "movie": None, "created": "2026-11-20T10:00:00"}
+    v3, v1 = sg_version(103, "A_140_v003", a_mov), sg_version(101, "A_140_v001", b_mov)
+    win._skd_loaded({"playlist": {"id": 4812, "code": "Dailies 11-30"}, "versions": [v3],
+                     "media": {103: (a_mov, probe(a_mov))}, "skipped": []})
+    assert win.pl.name == "Dailies 11-30" and [i["id"] for i in win.pl.items()] == ["sg103"]
+    assert win.playlist_panel.refresh_btn.isVisibleTo(win.playlist_panel) and win.a_refresh.isEnabled()
+    win.player.seek(7)
+    pump(0.2)
+    v4 = sg_version(104, "A_140_v004", b_mov)
+    skd.prepare = lambda pid, report, cancelled: {"playlist": {"id": pid, "code": "Dailies 11-30"}, "versions": [v3, v4],
+                                                  "media": {103: (a_mov, probe(a_mov)), 104: (b_mov, probe(b_mov))},
+                                                  "skipped": []}
+    win.refresh_skd_playlist()
+    assert wait_for(lambda: len(win.pl.items()) == 2), "the new Version becomes a clip"
+    assert [i["id"] for i in win.pl.items()] == ["sg103", "sg104"] and win.cur == "sg103", "you stay on your clip"
+    assert win.player.frame == 7 and not win.dirty, "same frame, and the new clip list is saved for everyone"
+    assert "A_140_v004" in win.status.currentMessage()
+    win.refresh_skd_playlist()
+    assert wait_for(lambda: "up to date" in win.status.currentMessage())
+
+    # --- Compare Versions: another Version of the shot, wiped across the frame or side by side
+    asked = []
+    skd.fetch_entity_versions = lambda vid: asked.append(vid) or {
+        "version": vid, "entity": "A_140", "entity_type": "Shot", "versions": [v4, v3, v1]}
+    skd.prepare_compare = lambda v, report, cancelled: {"version": v, "path": v["paths"][0], "info": probe(v["paths"][0])}
+    assert win.compare_btn.isEnabled()
+    win._fill_compare_menu()
+    assert wait_for(lambda: 103 in win.entity_versions) and asked == [103]
+    win._fill_compare_menu()
+    labels = [a.text() for a in win.compare_menu.actions()]
+    assert not any(t.startswith("A_140_v003") for t in labels), "not the clip itself"
+    pick = next(a for a in win.compare_menu.actions() if a.text().startswith("A_140_v001"))
+    pick.trigger()
+    cv = win.canvas
+    assert wait_for(lambda: win.compare and cv.compare_img is not None), "the compared version decodes"
+    assert cv.compare_mode == "wipe" and cv.compare_labels == ("A_140_v003", "A_140_v001") and win.compare_btn.isChecked()
+    win.show()
+    pump(0.4)
+    cv.grab().save(os.path.join(SHOTS, "10_compare_wipe.png"))
+    # dragging the wipe line moves it and draws nothing
+    layers_before = len(Playlist.live(win._item().get("layers", {})))
+    x, y = cv._wipe_x(), cv._frame_rect().center().y()
+    cv._down(QPointF(x, y), 1.0, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    cv._move(QPointF(cv._frame_rect().left() + cv._frame_rect().width() * 0.25, y), 1.0, Qt.KeyboardModifier.NoModifier)
+    cv._up()
+    assert abs(cv.wipe - 0.25) < 0.02 and cv.live is None
+    pump(0.2)
+    assert len(Playlist.live(win._item().get("layers", {}))) == layers_before
+    # it follows the playhead
+    win.step(5)
+    assert wait_for(lambda: win.comparer.cache.has((win.comparer.index(win.player.frame), win.comparer.size)))
+    win.set_compare_mode("side")
+    pump(0.4)
+    assert cv._frame_rect().right() <= cv.width() / 2 and cv._compare_rect().left() >= cv.width() / 2
+    cv.grab().save(os.path.join(SHOTS, "11_compare_side.png"))
+    # drawing still goes on the current version, in the left half
+    drag(win, [(200 + i * 40, 400) for i in range(10)])
+    assert len(Playlist.live(win._item().get("layers", {}))) == layers_before + 1
+    win.player.play()
+    pump(0.5)
+    win.player.pause()
+    assert cv.compare_img is not None
+    # another clip ends the comparison
+    win.open_item("sg104")
+    assert win.compare is None and cv.compare_mode is None and not win.comparer.decoder and not win.compare_btn.isChecked()
     win.dirty = False
     print("ALL OK")
 

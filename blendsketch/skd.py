@@ -162,6 +162,41 @@ def fetch_versions(playlist_id: int) -> dict:
     return _helper("versions", str(playlist_id))
 
 
+def sg_playlist_id(pl) -> int | None:
+    """The ShotGrid playlist a BlendSketch playlist was opened from (SKD Open Playlist), if any."""
+    m = re.fullmatch(r"sg_playlist_(\d+)", str(pl.data.get("id") or ""))
+    return int(m.group(1)) if m else None
+
+
+# ---------------------------------------------------------------- comparing versions
+
+def fetch_entity_versions(version_id: int) -> dict:
+    """The Versions of a Version's shot or asset, newest first (sg_helper.entity_versions):
+    {"version", "entity", "entity_type", "versions": [{id, code, artist, task, step, created, paths, movie, ...}]}."""
+    return _helper("entity_versions", str(int(version_id)))
+
+
+def compare_choices(data: dict) -> list[tuple[dict, str]]:
+    """(version, label) for the Versions to compare the current one with: every other Version of
+    the shot or asset, newest first. "A_140_v023 · Lighting · Shinnae Lee · Nov 18" (the
+    department's name is left out when it's already in the Version's name)."""
+    out = []
+    for v in data.get("versions") or []:
+        if v["id"] == data.get("version"):
+            continue
+        dept = v.get("step") or v.get("task") or ""
+        when = ""
+        if v.get("created"):
+            try:
+                d = dt.datetime.fromisoformat(v["created"])
+                when = f"{d:%b} {d.day}" + (f", {d.year}" if d.year != dt.date.today().year else "")
+            except ValueError:
+                pass
+        parts = [v["code"], "" if dept.lower() in v["code"].lower() else dept, v.get("artist") or "", when]
+        out.append((v, " · ".join(x for x in parts if x)))
+    return out
+
+
 # ---------------------------------------------------------------- review notes
 
 # Note priorities: ShotGrid code (High, Medium, Low, Could Be Better), then the label SKD uses.
@@ -224,10 +259,11 @@ def byu_id() -> str:
 
 
 def send_note(version_id: int, departments: list[dict], text: str, frame: int | None, author: str,
-              priority: str = DEFAULT_PRIORITY, as_id: str | None = None) -> dict:
+              priority: str = DEFAULT_PRIORITY, as_id: str | None = None, playlist: str | None = None) -> dict:
     """Create one ShotGrid Note on the Version for the chosen tasks' assignees (see sg_helper.note).
     departments: [{"task": task id, "kickback": bool}], the first naming the note. `frame` is as
-    shown to the user (1-based). The Note is created as the ShotGrid user with BYU ID as_id
+    shown to the user (1-based); `playlist` is the review playlist's name, named in the note's last
+    line with the frame. The Note is created as the ShotGrid user with BYU ID as_id
     (this machine's login unless given), under their permissions. Returns {"id", "priority", "departments": [{task, step, to,
     kickback, asset?}], the first department's fields, and "kickback_error" if the note went in
     but a status didn't change}."""
@@ -235,7 +271,8 @@ def send_note(version_id: int, departments: list[dict], text: str, frame: int | 
         raise SKDError(f"Unknown priority {priority!r}.")
     depts = [{"task": int(d["task"]), "kickback": bool(d.get("kickback"))} for d in departments]
     return _helper("note", stdin={"version": int(version_id), "departments": depts, "text": text, "frame": frame,
-                                  "author": author, "priority": priority, "as": as_id or byu_id()})
+                                  "author": author, "priority": priority, "as": as_id or byu_id(),
+                                  "playlist": playlist or ""})
 
 
 def fetch_shot_notes(version_id: int) -> dict:
@@ -268,7 +305,7 @@ def edit_note(version_id: int, note_id: int, text: str, priority: str, was: str,
 
 
 def note_text(note: dict) -> str:
-    """A Note's text without the "(frame 12 of A_140_v025, from BlendSketch)" line BlendSketch adds."""
+    """A Note's text without the "(frame 12 of A_140_v025, playlist ..., from BlendSketch)" line BlendSketch adds."""
     return re.sub(r"\n*\([^()\n]*from BlendSketch\)\s*$", "", note.get("content") or "").strip()
 
 
@@ -454,6 +491,42 @@ def sync(pl, versions: list[dict], media: dict[int, tuple[str, dict]], mappings,
 
 
 
+def footage(v: dict, label: str, report, cancelled) -> str | None:
+    """A Version's movie: on disk if it has one, else its ShotGrid upload, downloaded into the
+    shared cache the first time. None if cancelled; SKDError if there's none to get."""
+    path = disk_movie(v)
+    if path:
+        return path
+    path = cached_movie(v)
+    if not path:
+        raise SKDError("no movie on disk or in ShotGrid")
+    if os.path.isfile(path):
+        try:
+            os.utime(path)  # in use: keeps prune_cache from deleting it
+        except OSError:
+            pass
+        return path
+
+    def progress(done, total):
+        report(f"Downloading {label}… {done / 1e6:.1f} of {total / 1e6:.1f} MB" if total
+               else f"Downloading {label}… {done / 1e6:.1f} MB", done, total)
+    return path if download(v["movie"]["url"], path, progress, cancelled) else None
+
+
+def prepare_compare(v: dict, report, cancelled) -> dict | None:
+    """Get a Version's footage for comparing: {"version", "path", "info"}, or None if cancelled."""
+    from .media import MediaError, probe
+
+    path = footage(v, v["code"], report, cancelled)
+    if path is None:
+        return None
+    report(f"Reading {v['code']}…", 0, 0)
+    try:
+        return {"version": v, "path": path, "info": probe(path)}
+    except MediaError as e:
+        raise SKDError(str(e)) from e
+
+
 def prepare(playlist_id: int, report, cancelled) -> dict | None:
     """Fetch a playlist's Versions and get footage for each, downloading uploads not yet cached.
 
@@ -472,27 +545,13 @@ def prepare(playlist_id: int, report, cancelled) -> dict | None:
         if cancelled():
             return None
         label = f"{v['code']}  ({n} of {len(versions)})"
-        path = disk_movie(v)
-        if not path:
-            path = cached_movie(v)
-            if not path:
-                skipped.append(f"{v['code']}: no movie on disk or in ShotGrid")
-                continue
-            if not os.path.isfile(path):
-                def progress(done, total, label=label):
-                    report(f"Downloading {label}… {done / 1e6:.1f} of {total / 1e6:.1f} MB" if total
-                           else f"Downloading {label}… {done / 1e6:.1f} MB", done, total)
-                try:
-                    if not download(v["movie"]["url"], path, progress, cancelled):
-                        return None
-                except SKDError as e:
-                    skipped.append(f"{v['code']}: {e}")
-                    continue
-            else:
-                try:
-                    os.utime(path)  # in use: keeps prune_cache from deleting it
-                except OSError:
-                    pass
+        try:
+            path = footage(v, label, report, cancelled)
+        except SKDError as e:
+            skipped.append(f"{v['code']}: {e}")
+            continue
+        if path is None:
+            return None
         report(f"Reading {label}…", n, len(versions))
         try:
             media[v["id"]] = (path, probe(path))

@@ -59,6 +59,7 @@ class PlaylistPanel(QWidget):
     renameRequested = Signal(str)
     filesDropped = Signal(list)
     thumbReady = Signal()
+    refreshRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -71,6 +72,13 @@ class PlaylistPanel(QWidget):
         self.name.setPlaceholderText("Playlist name")
         self.name.editingFinished.connect(lambda: self.renameRequested.emit(self.name.text().strip()))
         head.addWidget(self.name, 1)
+        self.refresh_btn = QToolButton()
+        self.refresh_btn.setIcon(icon("refresh"))
+        self.refresh_btn.setToolTip("Refresh from ShotGrid: bring in Versions added to the playlist since you opened it "
+                                    "(⌘/Ctrl+Shift+R)")
+        self.refresh_btn.clicked.connect(self.refreshRequested)
+        self.refresh_btn.hide()
+        head.addWidget(self.refresh_btn)
         lay.addLayout(head)
         self.path_label = QLabel()
         self.path_label.setObjectName("Muted")
@@ -150,7 +158,8 @@ class PlaylistPanel(QWidget):
         self.thumbs[path] = img
         self.thumbReady.emit()
 
-    def set_playlist(self, name: str, path: str):
+    def set_playlist(self, name: str, path: str, from_shotgrid: bool = False):
+        self.refresh_btn.setVisible(from_shotgrid)
         self.name.setText(name)
         self.path_label.setText(path)
         self.path_label.setToolTip(path)
@@ -603,9 +612,11 @@ class LayersPanel(QWidget):
 
 
 class NoteCard(QFrame):
-    """One ShotGrid Note: who wrote it, when, its priority, its text, who it's for, and its status."""
+    """One ShotGrid Note: who wrote it, when, its text, who it's for, then its priority and status,
+    each changed in ShotGrid as soon as it's picked."""
 
     statusChosen = Signal(int, str)   # note id, status code
+    priorityChosen = Signal(int, str)  # note id, priority code
     jumpRequested = Signal(int)       # frame
     editRequested = Signal(int, str, str, str)  # note id, new text, priority code, the content it was
     resized = Signal()                # editing opened or closed
@@ -624,9 +635,8 @@ class NoteCard(QFrame):
         who.setStyleSheet(f"color: {author_color(note['author'] or '?')}; font-weight: 600;")
         top.addWidget(who)
         when = dt.datetime.fromisoformat(note["created"]).timestamp() if note.get("created") else None
-        meta = " · ".join(x for x in (when and fmt_time(when), skd.PRIORITY_LABELS.get(note.get("priority") or "", "")) if x)
-        if meta:
-            m = QLabel(meta)
+        if when:
+            m = QLabel(fmt_time(when))
             m.setObjectName("Muted")
             top.addWidget(m)
         top.addStretch(1)
@@ -640,16 +650,9 @@ class NoteCard(QFrame):
         self.edit_btn = QToolButton()
         self.edit_btn.setObjectName("BlendChip")
         self.edit_btn.setText("Edit")
-        self.edit_btn.setToolTip("Change this note's text and priority in ShotGrid (if your ShotGrid permissions allow it)")
+        self.edit_btn.setToolTip("Change this note's text in ShotGrid (if your ShotGrid permissions allow it)")
         self.edit_btn.clicked.connect(self.start_edit)
         top.addWidget(self.edit_btn)
-        self.status = QComboBox()
-        self.status.setToolTip("This note's status in ShotGrid")
-        for code, name in statuses:
-            self.status.addItem(name, code)
-        self.set_status(note.get("status"))
-        self.status.activated.connect(lambda i: self.statusChosen.emit(self.note_id, self.status.itemData(i)))
-        top.addWidget(self.status)
         lay.addLayout(top)
         subject = note.get("subject") or ""
         if subject and not any(subject.endswith(f"'s Note on {e}") for e in [note.get("_entity", "")] + (note.get("assets") or [])):
@@ -671,11 +674,30 @@ class NoteCard(QFrame):
             t.setObjectName("Muted")
             t.setWordWrap(True)
             lay.addWidget(t)
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(0, 3, 0, 0)
+        bottom.setSpacing(6)
+        self.priority = QComboBox()
+        self.priority.setToolTip("This note's priority in ShotGrid (if your ShotGrid permissions allow changing it)")
+        for code, label in skd.PRIORITIES:
+            self.priority.addItem(label, code)
+        self.set_priority(note.get("priority"))
+        self.priority.activated.connect(lambda i: self.priorityChosen.emit(self.note_id, self.priority.itemData(i)))
+        bottom.addWidget(self.priority)
+        bottom.addStretch(1)
+        self.status = QComboBox()
+        self.status.setToolTip("This note's status in ShotGrid")
+        for code, name in statuses:
+            self.status.addItem(name, code)
+        self.set_status(note.get("status"))
+        self.status.activated.connect(lambda i: self.statusChosen.emit(self.note_id, self.status.itemData(i)))
+        bottom.addWidget(self.status)
+        lay.addLayout(bottom)
         if note.get("status") in ("clsd", "obe", "nana", "oop"):
             text.setStyleSheet("color: #8a91a2;")
 
     def start_edit(self):
-        """Swap the text for an editor with the note's priority, Save and Cancel."""
+        """Swap the text for an editor with Save and Cancel."""
         if self.editor is not None:
             return
         self.editor = ed = QWidget()
@@ -684,16 +706,9 @@ class NoteCard(QFrame):
         el.setSpacing(4)
         self.edit_text = QPlainTextEdit(skd.note_text(self.note))
         self.edit_text.setObjectName("Compose")
-        self.edit_text.setFixedHeight(72)
+        self.edit_text.setFixedHeight(96)
         el.addWidget(self.edit_text)
         row = QHBoxLayout()
-        self.edit_priority = QComboBox()
-        self.edit_priority.setToolTip("The note's priority")
-        for code, label in skd.PRIORITIES:
-            self.edit_priority.addItem(label, code)
-        i = self.edit_priority.findData(self.note.get("priority") or skd.DEFAULT_PRIORITY)
-        self.edit_priority.setCurrentIndex(max(i, 0))
-        row.addWidget(self.edit_priority)
         row.addStretch(1)
         self.edit_cancel = QPushButton("Cancel")
         self.edit_cancel.clicked.connect(self.stop_edit)
@@ -705,6 +720,8 @@ class NoteCard(QFrame):
         lay = self.layout()
         lay.insertWidget(lay.indexOf(self.text) + 1, ed)
         self.text.hide()
+        # shown now, not when Qt gets to it, so the panel's height counts it (else it's squashed)
+        ed.show()
         self.edit_btn.setEnabled(False)
         self.resized.emit()
         self.edit_text.setFocus()
@@ -722,7 +739,7 @@ class NoteCard(QFrame):
     def set_busy(self, on: bool):
         """Saving: the editor waits; if ShotGrid refuses, it's back as it was, to fix or cancel."""
         if self.editor is not None:
-            for w in (self.edit_text, self.edit_priority, self.edit_cancel, self.edit_save):
+            for w in (self.edit_text, self.edit_cancel, self.edit_save):
                 w.setEnabled(not on)
             self.edit_save.setText("Saving…" if on else "Save")
 
@@ -730,7 +747,11 @@ class NoteCard(QFrame):
         text = self.edit_text.toPlainText().strip()
         if not text:
             return
-        self.editRequested.emit(self.note_id, text, self.edit_priority.currentData(), self.note.get("content") or "")
+        self.editRequested.emit(self.note_id, text, self.note.get("priority") or skd.DEFAULT_PRIORITY,
+                                self.note.get("content") or "")
+
+    def set_priority(self, code: str | None):
+        self.priority.setCurrentIndex(max(self.priority.findData(code or skd.DEFAULT_PRIORITY), 0))
 
     def set_status(self, code: str | None):
         i = self.status.findData(code)
@@ -747,6 +768,7 @@ class ShotNotesPanel(QWidget):
     statusChosen = Signal(int, str)
     jumpRequested = Signal(int)
     editRequested = Signal(int, str, str, str)
+    priorityChosen = Signal(int, str)
     refreshRequested = Signal()
     FIRST = 5
 
@@ -797,6 +819,7 @@ class ShotNotesPanel(QWidget):
             card.statusChosen.connect(self.statusChosen)
             card.jumpRequested.connect(self.jumpRequested)
             card.editRequested.connect(self.editRequested)
+            card.priorityChosen.connect(self.priorityChosen)
             card.resized.connect(self._fit)
             self.rows.addWidget(card)
             self.cards[n["id"]] = card
@@ -847,6 +870,10 @@ class ShotNotesPanel(QWidget):
     def set_status(self, note_id: int, code: str):
         if note_id in self.cards:
             self.cards[note_id].set_status(code)
+
+    def set_priority(self, note_id: int, code: str):
+        if note_id in self.cards:
+            self.cards[note_id].set_priority(code)
 
 
 class DeptRow(QWidget):

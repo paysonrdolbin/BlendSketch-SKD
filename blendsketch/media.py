@@ -561,3 +561,76 @@ class Player(QObject):
                 self.frame = i
                 self.frameChanged.emit(i)
                 return
+
+
+class ComparePlayer(QObject):
+    """A second clip decoded in step with the Player, to compare against: it follows the
+    Player's frame (frame for frame, held on its last frame when it's shorter) and has no clock
+    or sound of its own."""
+
+    imageReady = Signal(int)
+    error = Signal(str)
+
+    def __init__(self, cache_mb: int = 512):
+        super().__init__()
+        self.cache = FrameCache(cache_mb)
+        self.decoder: Decoder | None = None
+        self.info = None
+        self.path = None
+        self.size = (16, 16)
+
+    def load(self, path: str, info: dict, size):
+        self.unload()
+        self.path, self.info, self.size = path, info, size
+        self.decoder = Decoder(path, info["frames"], self.cache, size)
+        self.decoder.looping = True
+        self.decoder.frameReady.connect(self.imageReady)
+        self.decoder.failed.connect(self.error)
+        self.decoder.start()
+
+    def unload(self):
+        if self.decoder:
+            self.decoder.stop()
+            self.decoder.deleteLater()
+            self.decoder = None
+        self.cache.clear()
+        self.path = self.info = None
+
+    def index(self, frame: int) -> int:
+        """The compared clip's frame shown with the Player's frame."""
+        return max(0, min(self.info["frames"] - 1, frame)) if self.info else 0
+
+    def set_size(self, size):
+        if size != self.size and self.decoder:
+            self.size = size
+            self.decoder.set_size(size)
+
+    def follow(self, frame: int, playing: bool, seek: bool):
+        """The Player moved to frame. seek asks for that frame now (else it's decoded ahead)."""
+        if not self.decoder:
+            return
+        i = self.index(frame)
+        if seek or not playing:
+            self.decoder.set_playing(playing, i)
+            self.decoder.request(i)
+        else:
+            self.decoder.set_playhead(i)
+
+    def set_playing(self, playing: bool, frame: int):
+        if self.decoder:
+            self.decoder.set_playing(playing, self.index(frame))
+
+    def image(self, frame: int) -> QImage | None:
+        """The compared frame for the Player's frame: that frame if it's decoded, else (while it
+        catches up) the nearest decoded one before it, so the view never goes blank."""
+        if not self.info:
+            return None
+        i = self.index(frame)
+        img = self.cache.get((i, self.size))
+        if img is not None:
+            return img
+        for k in range(i - 1, max(-1, i - 48), -1):
+            img = self.cache.get((k, self.size))
+            if img is not None:
+                return img
+        return None

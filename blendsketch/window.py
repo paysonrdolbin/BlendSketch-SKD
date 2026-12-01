@@ -7,9 +7,9 @@ import os
 import sys
 
 from PySide6.QtCore import QEvent, QObject, QProcess, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QApplication, QButtonGroup, QMenu, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPlainTextEdit, QProgressDialog, QPushButton, QSizePolicy, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
     QAbstractSpinBox,
 )
@@ -20,7 +20,7 @@ from . import APP_NAME, skd, update
 from .canvas import Canvas
 from .colors import author_color
 from .icons import icon
-from .media import MediaError, Player, VideoReader, frame_to_qimage, probe
+from .media import ComparePlayer, MediaError, Player, VideoReader, frame_to_qimage, probe
 from .layers import LayerStore, layer_order, make_layer, migrate
 from .panels import ComposeBox, LayersPanel, NotesTree, PlaylistPanel, PrefsDialog, ShotNotesPanel, scroll_wrap
 from .playlist import EXT, Playlist, PlaylistError, find_by_name, new_id, now
@@ -120,6 +120,12 @@ class MainWindow(QMainWindow):
         self.by_frame: dict[int, list] = {}      # visible layers, bottom to top
         self.all_by_frame: dict[int, list] = {}  # every live layer, hidden or not
         self.player = Player(prefs.cache_mb)
+        # Comparing the clip with another version of it: {"iid", "path", "info", "label", "vid"}
+        self.comparer = ComparePlayer(max(256, prefs.cache_mb // 4))
+        self.compare: dict | None = None
+        self.compare_mode = "wipe"
+        self.entity_versions: dict[int, dict | str] = {}  # version id -> its shot's versions, or why not
+        self._versions_loading: set[int] = set()
         self._build_ui()
         self._build_menus()
         self._wire()
@@ -246,6 +252,16 @@ class MainWindow(QMainWindow):
         self.zoom_label.ensurePolished()
         self.zoom_label.setFixedWidth(self.zoom_label.fontMetrics().horizontalAdvance("6400% of fit") + 8)
         row.addWidget(self.zoom_label)
+        self.compare_btn = QToolButton()
+        self.compare_btn.setIcon(icon("compare"))
+        self.compare_btn.setCheckable(True)
+        self.compare_btn.setToolTip("Compare Versions (C): compare this clip with another version of its shot or asset")
+        self.compare_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.compare_menu = QMenu(self.compare_btn)
+        self.compare_menu.aboutToShow.connect(self._fill_compare_menu)
+        self.compare_menu.aboutToHide.connect(lambda: self.compare_btn.setChecked(self.compare is not None))
+        self.compare_btn.setMenu(self.compare_menu)
+        row.addWidget(self.compare_btn)
         tbtn("fit", "Fit to view (F)", self.canvas.fit)
         self.mute_btn = QToolButton()
         self.mute_btn.setCheckable(True)
@@ -292,12 +308,12 @@ class MainWindow(QMainWindow):
             il.addWidget(sep)
         il.addStretch(1)
         scroll = scroll_wrap(insp)
-        scroll.setMinimumWidth(400)  # room for a note's status picker and the compose row
+        scroll.setMinimumWidth(460)  # room for a note's pickers, its editor and the compose row
         split.addWidget(scroll)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
         split.setStretchFactor(2, 0)
-        split.setSizes([240, 840, 440])
+        split.setSizes([240, 720, 520])
 
         self.status = self.statusBar()
         self.author_btn = QPushButton()
@@ -375,6 +391,8 @@ class MainWindow(QMainWindow):
             return a
 
         act(m, "SKD Open Playlist…", self.skd_open_dialog, "Ctrl+Shift+O")
+        self.a_refresh = act(m, "Refresh Playlist from ShotGrid", self.refresh_skd_playlist, "Ctrl+Shift+R")
+        self.a_refresh.setEnabled(False)
         m.addSeparator()
         act(m, "New Playlist…", self.new_playlist, QKeySequence.StandardKey.New)
         act(m, "Open Playlist…", self.open_dialog, QKeySequence.StandardKey.Open)
@@ -417,6 +435,17 @@ class MainWindow(QMainWindow):
         act(v, "Actual Pixels", self.canvas.set_actual_pixels, "Ctrl+1")
         act(v, "Zoom In", lambda: self.canvas.zoom_at(1.25, self.canvas.rect().center().toPointF()), QKeySequence.StandardKey.ZoomIn)
         act(v, "Zoom Out", lambda: self.canvas.zoom_at(0.8, self.canvas.rect().center().toPointF()), QKeySequence.StandardKey.ZoomOut)
+        v.addSeparator()
+        act(v, "Compare Versions…", self._show_compare_menu, "C")
+        self.a_wipe = act(v, "Compare: Wipe", lambda: self.set_compare_mode("wipe"), None)
+        self.a_side = act(v, "Compare: Side by Side", lambda: self.set_compare_mode("side"), None)
+        modes = QActionGroup(self)
+        for a in (self.a_wipe, self.a_side):
+            a.setCheckable(True)
+            modes.addAction(a)
+        self.a_wipe.setChecked(True)
+        self.a_stop_compare = act(v, "Stop Comparing", self.stop_compare, None)
+        self.a_stop_compare.setEnabled(False)
 
         p = mb.addMenu("&Playback")
         act(p, "Play / Pause", self.toggle_play, "Space")
@@ -448,6 +477,9 @@ class MainWindow(QMainWindow):
         self.player.playingChanged.connect(self._on_playing)
         self.player.error.connect(lambda m: self.status.showMessage(m, 6000))
         self.canvas.decodeSizeWanted.connect(self.player.set_size)
+        self.canvas.decodeSizeWanted.connect(lambda *_: self.compare and self.comparer.set_size(self.canvas.compare_decode_size()))
+        self.comparer.imageReady.connect(self._on_compare_image)
+        self.comparer.error.connect(lambda m: self.status.showMessage(f"Compared version: {m}", 6000))
         self.canvas.strokeCommitted.connect(self.add_stroke)
         self.canvas.layerWanted.connect(self._begin_layer)
         self.canvas.strokeCancelled.connect(self._drop_pending_layer)
@@ -479,6 +511,7 @@ class MainWindow(QMainWindow):
         self.compose.assetsWanted.connect(self._load_assets)
         self.shot_notes_panel.statusChosen.connect(self.set_note_status)
         self.shot_notes_panel.editRequested.connect(self.edit_note)
+        self.shot_notes_panel.priorityChosen.connect(self.set_note_priority)
         self.shot_notes_panel.jumpRequested.connect(lambda f: self.player.info and self.player.seek(f))
         self.shot_notes_panel.refreshRequested.connect(lambda: self._load_shot_notes(force=True))
         pp = self.playlist_panel
@@ -489,6 +522,7 @@ class MainWindow(QMainWindow):
         pp.renameRequested.connect(self._rename)
         pp.filesDropped.connect(self.add_media)
         pp.thumbReady.connect(self._refresh_playlist)
+        pp.refreshRequested.connect(self.refresh_skd_playlist)
 
     # ================================================================ tools & settings
 
@@ -602,6 +636,7 @@ class MainWindow(QMainWindow):
             w.setEnabled(on)
         for b in self.transport_buttons:
             b.setEnabled(on and bool(self.player.info) and self.player.frames > 1)
+        self.compare_btn.setEnabled(on and bool(self.player.info))
 
     def new_playlist(self):
         start = self.pl.folder if self.pl else os.path.expanduser("~")
@@ -649,14 +684,21 @@ class MainWindow(QMainWindow):
         """Fetch a ShotGrid playlist's footage in the background, then open its shared notes file."""
         if not self.maybe_save():
             return
-        progress = QProgressDialog("Reading the playlist from ShotGrid…", "Cancel", 0, 0, self)
-        progress.setWindowTitle("SKD Open Playlist")
+        self._with_progress("SKD Open Playlist", "Reading the playlist from ShotGrid…",
+                            lambda report, cancelled: skd.prepare(playlist_id, report, cancelled),
+                            self._skd_loaded, "Couldn't open the playlist")
+
+    def _with_progress(self, title: str, text: str, fn, done, failed_title: str):
+        """Run fn(report, cancelled) in the background behind a progress dialog with Cancel;
+        done(result) gets its answer (None if cancelled), a failure is shown under failed_title."""
+        progress = QProgressDialog(text, "Cancel", 0, 0, self)
+        progress.setWindowTitle(title)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setAutoReset(False)
         progress.setAutoClose(False)
         progress.setMinimumDuration(0)
         progress.setMinimumWidth(460)
-        worker = Worker(lambda report, cancelled: skd.prepare(playlist_id, report, cancelled), self)
+        worker = Worker(fn, self)
 
         def report(text, done, total):
             progress.setLabelText(text)
@@ -667,10 +709,59 @@ class MainWindow(QMainWindow):
         worker.progress.connect(report)
         worker.finished.connect(worker.deleteLater)  # only once the thread has stopped
         progress.canceled.connect(worker.cancel)
-        worker.succeeded.connect(lambda r: (progress.close(), self._skd_loaded(r)))
-        worker.failed.connect(lambda msg: (progress.close(), QMessageBox.warning(self, "Couldn't open the playlist", msg)))
+        worker.succeeded.connect(lambda r: (progress.close(), done(r)))
+        worker.failed.connect(lambda msg: (progress.close(), QMessageBox.warning(self, failed_title, msg)))
         worker.start()
         progress.show()
+
+    def refresh_skd_playlist(self):
+        """Bring the open SKD playlist up to date with ShotGrid: Versions added since it was
+        opened become clips (their footage fetched as when opening); notes are untouched, and
+        clips whose Version left the playlist stay, after the rest."""
+        pl = self.pl
+        pid = skd.sg_playlist_id(pl) if pl else None
+        if pid is None:
+            return
+        self._with_progress("Refresh Playlist", "Reading the playlist from ShotGrid…",
+                            lambda report, cancelled: skd.prepare(pid, report, cancelled),
+                            lambda r: self._skd_refreshed(pl, r), "Couldn't refresh the playlist")
+
+    def _skd_refreshed(self, pl: Playlist, r: dict | None):
+        if r is None:
+            self.status.showMessage("Cancelled", 3000)
+            return
+        if self.pl is not pl:
+            return  # another playlist was opened meanwhile
+        before = {it["id"] for it in pl.items()}
+        old_paths = dict(self.resolved)
+        changed = skd.sync(pl, r["versions"], r["media"], self.prefs.mappings, self.prefs.author)
+        code = r["playlist"]["code"]
+        if code and pl.name != code:
+            pl.rename(code)
+            changed = True
+        self._resolve_all()
+        if changed:
+            self.dirty = True
+            self.save()  # the clip list is shared: save it (merged) so everyone gets the same clips
+        added = [it["label"] for it in pl.items() if it["id"] not in before]
+        self.sg_tasks.clear()  # assignments may have changed too
+        self.shot_notes.clear()
+        if self.cur and self.resolved.get(self.cur) != old_paths.get(self.cur):
+            self.last_frame[self.cur] = self.player.frame
+            cur, self.cur = self.cur, None  # its footage moved: load it again
+            self.open_item(cur)
+        else:
+            self._load_tasks()
+            self._load_shot_notes(force=True)
+        self._after_merge()
+        if added:
+            self.status.showMessage(f"Added {len(added)} new version{'s' if len(added) != 1 else ''}: {', '.join(added)}", 10000)
+        else:
+            self.status.showMessage("The playlist is up to date with ShotGrid.", 5000)
+        if r["skipped"]:
+            n = len(r["skipped"])
+            QMessageBox.information(self, "Some Versions have no footage",
+                                    f"{n} Version{'s' if n != 1 else ''} couldn't be added:\n\n" + "\n".join(r["skipped"]))
 
     def _skd_loaded(self, r: dict | None):
         if r is None:
@@ -703,6 +794,7 @@ class MainWindow(QMainWindow):
                                     f"{n} Version{'s' if n != 1 else ''} couldn't be added:\n\n" + "\n".join(r["skipped"]))
 
     def _load_playlist(self, pl: Playlist):
+        self.stop_compare()
         self.player.unload()
         self.pl = pl
         self.cur = None
@@ -722,7 +814,8 @@ class MainWindow(QMainWindow):
         self.hidden_comments = set(view.get("comments", []))
         self.prefs.push_file(pl.path)
         self.playlist_panel.setEnabled(True)
-        self.playlist_panel.set_playlist(pl.name, pl.path)
+        self.playlist_panel.set_playlist(pl.name, pl.path, skd.sg_playlist_id(pl) is not None)
+        self.a_refresh.setEnabled(skd.sg_playlist_id(pl) is not None)
         self._resolve_all()
         converted = self._migrate()
         self._set_enabled(True)
@@ -787,6 +880,7 @@ class MainWindow(QMainWindow):
     # ================================================================ items
 
     def _no_item(self, message: str):
+        self.stop_compare()
         self.player.unload()
         self.canvas.set_source(0, 0)
         self.canvas.message = message
@@ -806,6 +900,8 @@ class MainWindow(QMainWindow):
         item = self.pl.item(iid)
         if not item:
             return
+        if self.compare and self.compare["iid"] != iid:
+            self.stop_compare()  # it was another clip's comparison
         self.cur = iid
         self._load_tasks()
         self._load_shot_notes()
@@ -950,6 +1046,9 @@ class MainWindow(QMainWindow):
         return self.by_frame.get(f, [])
 
     def _on_frame(self, i: int):
+        if self.compare:
+            self.comparer.follow(i, self.player.playing, seek=not self.player.playing)
+            self.canvas.set_compare_image(self.comparer.image(i))
         self.canvas.set_frame(i, self.player.image(i), self._layers_at(i), self._active_layer(i))
         self.timeline.set_current(i)
         self.tc.setText(f"{self._tc(i)}   <b>{i + 1}</b> / {self.player.frames}")
@@ -961,6 +1060,8 @@ class MainWindow(QMainWindow):
             self.canvas.set_frame(i, self.player.image(i), self._layers_at(i), self._active_layer(i))
 
     def _on_playing(self, playing: bool):
+        if self.compare:
+            self.comparer.set_playing(playing, self.player.frame)
         self.play_btn.setIcon(icon("pause" if playing else "play"))
         if not playing:
             self._refresh_frame_panels()
@@ -1325,7 +1426,7 @@ class MainWindow(QMainWindow):
         self.compose.set_sending(True)
         self.status.showMessage("Sending the note to ShotGrid…")
         worker = Worker(lambda report, cancelled: skd.send_note(
-            vid, note["departments"], text, frame + 1, author, note["priority"]), self)
+            vid, note["departments"], text, frame + 1, author, note["priority"], playlist=pl.name), self)
 
         def sent(result):
             rec = skd.note_record(result)
@@ -1431,6 +1532,35 @@ class MainWindow(QMainWindow):
                 self.shot_notes_panel.set_status(note_id, before)
             self.status.clearMessage()
             QMessageBox.warning(self, "Couldn't change the note's status", message)
+
+        worker.succeeded.connect(done)
+        worker.failed.connect(failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def set_note_priority(self, note_id: int, priority: str):
+        """Change a ShotGrid note's priority from its card, keeping its text; put it back if
+        ShotGrid refuses."""
+        vid = self._version_id()
+        data = self.shot_notes.get(vid) or {}
+        note = next((n for n in data.get("notes", []) if n["id"] == note_id), None)
+        if not vid or note is None or note.get("priority") == priority:
+            return
+        before, was = note.get("priority"), note["content"]
+        note["priority"] = priority
+        self.status.showMessage("Changing the note's priority in ShotGrid…")
+        worker = Worker(lambda report, cancelled: skd.edit_note(vid, note_id, skd.note_text(note) or was, priority, was), self)
+
+        def done(result):
+            note["content"], note["priority"] = result["content"], result["priority"]
+            self.status.showMessage(f"Note set to {skd.PRIORITY_LABELS.get(priority, priority)}.", 4000)
+
+        def failed(message):
+            note["priority"] = before
+            if self._version_id() == vid:
+                self.shot_notes_panel.set_priority(note_id, before)
+            self.status.clearMessage()
+            QMessageBox.warning(self, "Couldn't change the note's priority", message)
 
         worker.succeeded.connect(done)
         worker.failed.connect(failed)
@@ -1635,7 +1765,7 @@ class MainWindow(QMainWindow):
         for it in self.pl.items():
             if it["id"] not in self.resolved:
                 self.resolved[it["id"]] = self.pl.resolve(it, self.prefs.mappings)
-        self.playlist_panel.set_playlist(self.pl.name, self.pl.path)
+        self.playlist_panel.set_playlist(self.pl.name, self.pl.path, skd.sg_playlist_id(self.pl) is not None)
         cur = self._item()
         if self.cur and (cur is None or cur.get("deleted")):
             self.cur = None
@@ -1647,6 +1777,136 @@ class MainWindow(QMainWindow):
         self._refresh_notes()
         self._refresh_playlist()
         self._update_title()
+
+    # ================================================================ compare versions
+
+    def _show_compare_menu(self):
+        if self.player.info:
+            self.compare_btn.showMenu()
+
+    def _fill_compare_menu(self):
+        """The Compare menu: the other Versions of the clip's shot or asset (loaded from ShotGrid
+        the first time), other clips in the playlist, a file, and how to show them."""
+        m = self.compare_menu
+        m.clear()
+        it = self._item()
+        if not it or not self.player.info:
+            m.addAction("Open a clip to compare it").setEnabled(False)
+            return
+        vid = (it.get("sg") or {}).get("version_id")
+        cur_vid = (self.compare or {}).get("vid")
+        if vid:
+            data = self.entity_versions.get(vid)
+            if data is None:
+                self._load_entity_versions(vid)
+                m.addAction("Loading versions from ShotGrid…").setEnabled(False)
+            elif isinstance(data, str):
+                m.addAction(f"Couldn't load the versions: {data}").setEnabled(False)
+                m.addAction("Try Again", lambda: (self.entity_versions.pop(vid, None), self._show_compare_menu()))
+            else:
+                choices = skd.compare_choices(data)
+                m.addSection(f"Other versions of {data['entity']}" if choices else f"{data['entity']} has no other versions")
+                for v, label in choices[:40]:
+                    a = m.addAction(label, lambda v=v: self.compare_with_version(v))
+                    a.setCheckable(True)
+                    a.setChecked(v["id"] == cur_vid)
+                if len(choices) > 40:
+                    more = m.addMenu(f"Older ({len(choices) - 40})")
+                    for v, label in choices[40:]:
+                        more.addAction(label, lambda v=v: self.compare_with_version(v))
+        others = [o for o in self.pl.items() if o["id"] != self.cur and self.resolved.get(o["id"])]
+        if others:
+            clips = m.addMenu("Another Clip in This Playlist")
+            for o in others:
+                clips.addAction(o["label"], lambda o=o: self.compare_with_file(self.resolved[o["id"]], o["label"]))
+        m.addAction("A File…", self._compare_file_dialog)
+        m.addSeparator()
+        for a in (self.a_wipe, self.a_side):
+            m.addAction(a)
+        m.addAction(self.a_stop_compare)
+
+    def _load_entity_versions(self, vid: int):
+        if vid in self._versions_loading:
+            return
+        self._versions_loading.add(vid)
+        worker = Worker(lambda report, cancelled: skd.fetch_entity_versions(vid), self)
+
+        def loaded(data):
+            self._versions_loading.discard(vid)
+            self.entity_versions[vid] = data
+            if self.compare_menu.isVisible():
+                self._fill_compare_menu()
+
+        def failed(message):
+            self._versions_loading.discard(vid)
+            self.entity_versions[vid] = message
+            if self.compare_menu.isVisible():
+                self._fill_compare_menu()
+
+        worker.succeeded.connect(loaded)
+        worker.failed.connect(failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def compare_with_version(self, v: dict):
+        """Compare the clip with a ShotGrid Version, fetching its footage first if it isn't here."""
+        iid = self.cur
+        self._with_progress("Compare Versions", f"Getting {v['code']}…",
+                            lambda report, cancelled: skd.prepare_compare(v, report, cancelled),
+                            lambda r: r is not None and self.cur == iid and self._start_compare(
+                                r["path"], r["info"], v["code"], v["id"]),
+                            f"Couldn't get {v['code']}")
+
+    def _compare_file_dialog(self):
+        start = os.path.dirname(self.player.path or "") or (self.pl.folder if self.pl else os.path.expanduser("~"))
+        path, _ = QFileDialog.getOpenFileName(self, "Compare with", start, MEDIA_FILTER)
+        if path:
+            self.compare_with_file(path, os.path.splitext(os.path.basename(path))[0])
+
+    def compare_with_file(self, path: str, label: str):
+        try:
+            info = probe(path)
+        except MediaError as e:
+            QMessageBox.warning(self, "Couldn't compare", str(e))
+            return
+        self._start_compare(path, info, label, None)
+
+    def _start_compare(self, path: str, info: dict, label: str, vid: int | None):
+        it = self._item()
+        if not it or not self.player.info:
+            return
+        self.compare = {"iid": self.cur, "path": path, "info": info, "label": label, "vid": vid}
+        self.canvas.set_compare(self.compare_mode, (info["width"], info["height"]), (it["label"], label))
+        self.comparer.load(path, info, self.canvas.compare_decode_size())
+        self.comparer.follow(self.player.frame, self.player.playing, seek=True)
+        self.compare_btn.setChecked(True)
+        self.a_stop_compare.setEnabled(True)
+        note = ""
+        if abs(info["fps"] - self.player.fps) > 0.01:
+            note = f" It plays at {info['fps']:g} fps, this clip at {self.player.fps:g}; they're matched frame for frame."
+        elif info["frames"] != self.player.frames:
+            note = f" It has {info['frames']} frames, this clip {self.player.frames}."
+        self.status.showMessage(f"Comparing with {label}.{note}", 8000)
+
+    def stop_compare(self):
+        if self.compare is None:
+            return
+        self.compare = None
+        self.comparer.unload()
+        self.canvas.set_compare(None)
+        self.compare_btn.setChecked(False)
+        self.a_stop_compare.setEnabled(False)
+
+    def set_compare_mode(self, mode: str):
+        self.compare_mode = mode
+        (self.a_wipe if mode == "wipe" else self.a_side).setChecked(True)
+        if self.compare:
+            info = self.compare["info"]
+            self.canvas.set_compare(mode, (info["width"], info["height"]), self.canvas.compare_labels)
+
+    def _on_compare_image(self, i: int):
+        if self.compare and i == self.comparer.index(self.player.frame):
+            self.canvas.set_compare_image(self.comparer.image(self.player.frame))
 
     # ================================================================ export
 
@@ -1792,6 +2052,7 @@ class MainWindow(QMainWindow):
         if not self.maybe_save():
             e.ignore()
             return
+        self.comparer.unload()
         self.player.unload()
         self.prefs.set_geometry(self.saveGeometry())
         super().closeEvent(e)

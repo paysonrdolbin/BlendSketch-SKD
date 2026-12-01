@@ -15,6 +15,8 @@ from .colors import to_hex
 PAINT_TOOLS = ("pen", "brush", "erase")  # stroke kinds drawn live into a layer of their own
 SHAPE_TOOLS = ("line", "arrow", "rect", "ellipse")
 RING_TOOLS = ("pen", "brush", "smudge", "eraser")
+SIDE_GAP = 8      # between the two clips, side by side
+WIPE_GRAB = 8     # how near the wipe line (in px) a press grabs it instead of drawing
 
 
 class Canvas(QWidget):
@@ -70,6 +72,14 @@ class Canvas(QWidget):
         self._toast_timer.timeout.connect(self._hide_toast)
         self._size_timer = QTimer(self, singleShot=True, interval=120)
         self._size_timer.timeout.connect(self._emit_decode_size)
+        # Comparing with another version: "wipe" shows it right of a line you drag across the
+        # frame, "side" shows it beside the frame. You still draw on the current version.
+        self.compare_mode: str | None = None
+        self.compare_img: QImage | None = None
+        self.compare_src = (0, 0)               # the compared clip's own size
+        self.compare_labels = ("", "")          # current, compared
+        self.wipe = 0.5                         # where the wipe line is, across the frame
+        self._wiping = False
 
     # ------------------------------------------------------------ state from the window
 
@@ -102,6 +112,65 @@ class Canvas(QWidget):
         self.layers, self.active = layers, active
         self.invalidate()
 
+    def set_compare(self, mode: str | None, src=(0, 0), labels=("", "")):
+        """Start, change or (mode None) stop comparing with another clip of size src."""
+        layout_changed = (mode == "side") != (self.compare_mode == "side")
+        self.compare_mode = mode
+        if mode is None:
+            self.compare_img = None
+        else:
+            self.compare_src, self.compare_labels = src, labels
+        if layout_changed:
+            self.pan = QPointF(0, 0)
+            self._size_timer.start(0)
+        self.update()
+
+    def set_compare_image(self, img: QImage | None):
+        if img is not None or self.compare_img is None:
+            self.compare_img = img
+        self.update()
+
+    def compare_decode_size(self) -> tuple[int, int]:
+        """The size to decode the compared clip at: as it's shown, never above its own size."""
+        bw, bh = self.compare_src
+        if not bw or not bh:
+            return (16, 16)
+        r = self._compare_rect()
+        k = min(1.0, r.width() * self.devicePixelRatioF() / bw)
+        return (max(16, int(bw * k) // 2 * 2), max(16, int(bh * k) // 2 * 2))
+
+    def _view_w(self) -> float:
+        """The width the current clip is fitted into: half the viewer side by side."""
+        return (self.width() - SIDE_GAP) / 2 if self.compare_mode == "side" else self.width()
+
+    def _frame_rect(self) -> QRectF:
+        o, s = self._origin(), self._scale()
+        return QRectF(o.x(), o.y(), self.src_w * s, self.src_h * s)
+
+    def _compare_rect(self) -> QRectF:
+        """Where the compared clip is drawn: fitted into the current clip's frame (its aspect
+        kept), and side by side, moved over into the right half."""
+        t = self._frame_rect()
+        bw, bh = self.compare_src
+        if not bw or not bh:
+            return t
+        k = min(t.width() / bw, t.height() / bh)
+        w, h = bw * k, bh * k
+        r = QRectF(t.center().x() - w / 2, t.center().y() - h / 2, w, h)
+        if self.compare_mode == "side":
+            r.translate(self._view_w() + SIDE_GAP, 0)
+        return r
+
+    def _wipe_x(self) -> float:
+        t = self._frame_rect()
+        return t.left() + self.wipe * t.width()
+
+    def _near_wipe(self, pos: QPointF) -> bool:
+        if self.compare_mode != "wipe" or self.frame_img is None:
+            return False
+        t = self._frame_rect()
+        return abs(pos.x() - self._wipe_x()) <= WIPE_GRAB and t.top() <= pos.y() <= t.bottom()
+
     def invalidate(self):
         """Something changed; _ensure_base works out whether a full rebuild is needed."""
         self._comp = None
@@ -112,12 +181,12 @@ class Canvas(QWidget):
     def _scale(self) -> float:
         if not self.src_w:
             return 1.0
-        fit = min(self.width() / self.src_w, self.height() / self.src_h)
+        fit = min(self._view_w() / self.src_w, self.height() / self.src_h)
         return fit * self.zoom
 
     def _origin(self) -> QPointF:
         s = self._scale()
-        return QPointF((self.width() - self.src_w * s) / 2 + self.pan.x(), (self.height() - self.src_h * s) / 2 + self.pan.y())
+        return QPointF((self._view_w() - self.src_w * s) / 2 + self.pan.x(), (self.height() - self.src_h * s) / 2 + self.pan.y())
 
     def to_src(self, p: QPointF) -> tuple[float, float]:
         o, s = self._origin(), self._scale()
@@ -155,7 +224,7 @@ class Canvas(QWidget):
     def set_actual_pixels(self):
         if not self.src_w:
             return
-        fit = min(self.width() / self.src_w, self.height() / self.src_h)
+        fit = min(self._view_w() / self.src_w, self.height() / self.src_h)
         self.zoom = 1 / (fit * self.devicePixelRatioF())
         self.pan = QPointF(0, 0)
         self._size_timer.start(0)
@@ -270,10 +339,79 @@ class Canvas(QWidget):
         o = self._origin()
         target = QRectF(o.x(), o.y(), self.src_w * s, self.src_h * s)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, s * self.devicePixelRatioF() < self._img_scale() * 0.999 or self.zoom <= 1.0)
-        p.drawImage(target, img)
+        if self.compare_mode == "side":
+            p.save()
+            p.setClipRect(QRectF(0, 0, self._view_w(), self.height()))
+            p.drawImage(target, img)
+            p.restore()
+        else:
+            p.drawImage(target, img)
+        if self.compare_mode:
+            self._paint_compare(p, target)
         self._paint_overlays(p, s)
         if self._toast:
             self._paint_toast(p)
+
+    def _paint_compare(self, p: QPainter, target: QRectF):
+        """The compared clip (right of the wipe line, or in the right half), the wipe line, and
+        a name tag on each side."""
+        r = self._compare_rect()
+        p.save()
+        if self.compare_mode == "wipe":
+            x = self._wipe_x()
+            p.setClipRect(QRectF(x, 0, self.width() - x, self.height()))
+        else:
+            left = self._view_w() + SIDE_GAP
+            p.setClipRect(QRectF(left, 0, self.width() - left, self.height()))
+        if self.compare_img is not None:
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            p.drawImage(r, self.compare_img)
+        else:
+            p.setPen(QColor("#8a91a2"))
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, "Loading…")
+        p.restore()
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.compare_mode == "wipe":
+            x = self._wipe_x()
+            top, bottom = max(0.0, target.top()), min(float(self.height()), target.bottom())
+            for color, w in (("#000000", 3), ("#f2b84b", 1.5)):
+                p.setPen(QPen(QColor(color), w))
+                p.drawLine(QPointF(x, top), QPointF(x, bottom))
+            c = QPointF(x, (top + bottom) / 2)
+            p.setPen(QPen(QColor("#000000"), 1))
+            p.setBrush(QColor("#f2b84b"))
+            p.drawEllipse(c, 9, 9)
+            p.setPen(QPen(QColor("#1b1404"), 1.6))
+            for d in (-1, 1):  # a small arrow each way: drag me
+                p.drawLine(c + QPointF(d * 2, -3.5), c + QPointF(d * 5.5, 0))
+                p.drawLine(c + QPointF(d * 5.5, 0), c + QPointF(d * 2, 3.5))
+            a_box = QRectF(target.left(), target.top(), max(0.0, x - target.left()), target.height())
+            b_box = QRectF(x, r.top(), max(0.0, r.right() - x), r.height())
+        else:
+            a_box, b_box = target, r
+        self._tag(p, a_box, self.compare_labels[0], left=True)
+        self._tag(p, b_box, self.compare_labels[1], left=False)
+        p.restore()
+
+    def _tag(self, p: QPainter, box: QRectF, text: str, left: bool):
+        """A name tag in a bottom corner of box (kept inside the viewer)."""
+        if not text or box.width() < 40:
+            return
+        f = QFont(self.font())
+        f.setPointSizeF(max(8.0, f.pointSizeF() - 1))
+        p.setFont(f)
+        fm = p.fontMetrics()
+        text = fm.elidedText(text, Qt.TextElideMode.ElideMiddle, int(min(box.width() - 20, 360)))
+        w, h = fm.horizontalAdvance(text) + 16, fm.height() + 8
+        y = min(box.bottom(), self.height()) - h - 10
+        x = max(box.left(), 0) + 10 if left else min(box.right(), self.width()) - w - 10
+        tag = QRectF(x, y, w, h)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(11, 12, 16, 200))
+        p.drawRoundedRect(tag, 5, 5)
+        p.setPen(QColor("#e9ecf2"))
+        p.drawText(tag, Qt.AlignmentFlag.AlignCenter, text)
 
     # ------------------------------------------------------------ on-canvas reminders
 
@@ -306,7 +444,8 @@ class Canvas(QWidget):
         if self._mouse is None:
             return
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        if self.tool in RING_TOOLS and not self._pick and not self._panning:
+        if self.tool in RING_TOOLS and not self._pick and not self._panning and not self._wiping \
+                and not (self.live is None and self._near_wipe(self._mouse)):
             d = max(4.0, self.settings["sizes"][self.tool] * s)
             for color, w in (("#000000", 3), ("#ffffff", 1)):
                 p.setPen(QPen(QColor(color), w))
@@ -407,6 +546,9 @@ class Canvas(QWidget):
             return
         if button != Qt.MouseButton.LeftButton:
             return
+        if self._near_wipe(pos):
+            self._wiping = True
+            return
         if self.picking():
             self._update_pick(pos)
             if self._pick:
@@ -468,6 +610,16 @@ class Canvas(QWidget):
             self.pan = pan0 + (pos - start)
             self.update()
             return
+        if self._wiping:
+            t = self._frame_rect()
+            self.wipe = max(0.0, min(1.0, (pos.x() - t.left()) / max(1.0, t.width())))
+            self.update()
+            return
+        if self.live is None and self.compare_mode == "wipe":
+            if self._near_wipe(pos):
+                self.setCursor(Qt.CursorShape.SplitHCursor)
+            elif self.cursor().shape() == Qt.CursorShape.SplitHCursor:
+                self.unsetCursor()
         if self.picking():
             self._update_pick(pos)
             self.update()
@@ -520,6 +672,9 @@ class Canvas(QWidget):
         return a[0] + math.cos(ang) * L, a[1] + math.sin(ang) * L
 
     def _up(self):
+        if self._wiping:
+            self._wiping = False
+            return
         if self._panning:
             self._panning = None
             self.unsetCursor()
