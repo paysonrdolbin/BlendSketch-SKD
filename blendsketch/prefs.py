@@ -93,6 +93,16 @@ class Prefs:
         self._set("skd_department", v)
 
     @property
+    def skd_shot(self) -> int | None:
+        """The ShotGrid shot last opened in the Shots tab."""
+        v = self._get("skd_shot", None)
+        return v if isinstance(v, int) else None
+
+    @skd_shot.setter
+    def skd_shot(self, v: int | None):
+        self._set("skd_shot", v)
+
+    @property
     def recent_files(self) -> list[str]:
         return self._get("recent_files", [])
 

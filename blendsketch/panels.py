@@ -9,7 +9,7 @@ from PySide6.QtGui import QAction, QColor, QFont, QIcon, QImage, QPainter, QPixm
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox,
-    QHeaderView, QStyle, QStyleOptionViewItem, QToolButton, QTreeWidget, QTreeWidgetItem, QMenu, QVBoxLayout, QWidget,
+    QHeaderView, QSplitter, QStyle, QStyleOptionViewItem, QToolButton, QTreeWidget, QTreeWidgetItem, QMenu, QVBoxLayout, QWidget,
 )
 
 from . import skd
@@ -49,6 +49,37 @@ class _ThumbJob(QRunnable):
         except Exception:
             img = QImage()
         self.signals.done.emit(self.path, img)
+
+
+class Thumbs(QObject):
+    """Thumbnails of footage, made off the UI thread once per path. `ready` fires as each arrives."""
+
+    ready = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.images: dict[str, QImage] = {}
+        self._pending: set[str] = set()
+        self._signals = _ThumbSignals()
+        self._signals.done.connect(self._done)
+
+    def apply(self, it: QListWidgetItem, path: str | None, frames: int):
+        """Give a list row its footage's thumbnail, or start making one."""
+        if not path:
+            return
+        img = self.images.get(path)
+        if img is not None:
+            if not img.isNull():
+                it.setIcon(QIcon(QPixmap.fromImage(img)))
+        elif path not in self._pending:
+            self._pending.add(path)
+            QThreadPool.globalInstance().start(_ThumbJob(path, frames, self._signals))
+
+    def _done(self, path, img):
+        self._pending.discard(path)
+        img.setDevicePixelRatio(2)
+        self.images[path] = img
+        self.ready.emit()
 
 
 class PlaylistPanel(QWidget):
@@ -108,10 +139,8 @@ class PlaylistPanel(QWidget):
         btns.addWidget(self.remove_btn)
         lay.addLayout(btns)
         self.setAcceptDrops(True)
-        self.thumbs: dict[str, QImage] = {}
-        self._pending = set()
-        self._signals = _ThumbSignals()
-        self._signals.done.connect(self._thumb_done)
+        self.thumbs = Thumbs(self)
+        self.thumbs.ready.connect(self.thumbReady)
         self._building = False
 
     def _with_current(self, sig):
@@ -142,21 +171,11 @@ class PlaylistPanel(QWidget):
             it.setData(Qt.ItemDataRole.UserRole, r["id"])
             it.setData(Qt.ItemDataRole.UserRole + 1, r["missing"])
             it.setSizeHint(QSize(0, THUMB.height() + 16))
-            if r["path"] and r["path"] in self.thumbs and not self.thumbs[r["path"]].isNull():
-                it.setIcon(QIcon(QPixmap.fromImage(self.thumbs[r["path"]])))
-            elif r["path"] and r["path"] not in self._pending:
-                self._pending.add(r["path"])
-                QThreadPool.globalInstance().start(_ThumbJob(r["path"], r["frames"], self._signals))
+            self.thumbs.apply(it, r["path"], r["frames"])
             self.list.addItem(it)
             if r["id"] == current:
                 self.list.setCurrentItem(it)
         self._building = False
-
-    def _thumb_done(self, path, img):
-        self._pending.discard(path)
-        img.setDevicePixelRatio(2)
-        self.thumbs[path] = img
-        self.thumbReady.emit()
 
     def set_playlist(self, name: str, path: str, from_shotgrid: bool = False):
         self.refresh_btn.setVisible(from_shotgrid)
@@ -172,6 +191,274 @@ class PlaylistPanel(QWidget):
         paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
         if paths:
             self.filesDropped.emit(paths)
+
+
+class ShotFinder(QWidget):
+    """The project's shots by sequence, with a box to find one by name."""
+
+    shotChosen = Signal(dict)       # {id, code, sequence}
+    refreshRequested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        self.find = QLineEdit()
+        self.find.setPlaceholderText("Find a shot")
+        self.find.setClearButtonEnabled(True)
+        self.find.textChanged.connect(self._filter)
+        head.addWidget(self.find, 1)
+        self.refresh = QToolButton()
+        self.refresh.setIcon(icon("refresh"))
+        self.refresh.setToolTip("Load the shots from ShotGrid again")
+        self.refresh.clicked.connect(self.refreshRequested)
+        head.addWidget(self.refresh)
+        lay.addLayout(head)
+        self.message = QLabel("")
+        self.message.setObjectName("Muted")
+        self.message.setWordWrap(True)
+        lay.addWidget(self.message)
+        self.tree = QTreeWidget()
+        self.tree.setObjectName("ShotTree")
+        self.tree.setHeaderHidden(True)
+        self.tree.setIndentation(14)
+        self.tree.currentItemChanged.connect(self._current)
+        lay.addWidget(self.tree, 1)
+        self.shots: list[dict] = []
+        self._building = False
+        self.set_shots(None)
+
+    def set_shots(self, rows: list[dict] | None, message: str = "", current: int | None = None):
+        """rows: fetch_shots()'s answer, by sequence; None shows message instead."""
+        self.shots = rows or []
+        self._building = True
+        self.tree.clear()
+        groups: dict[str, QTreeWidgetItem] = {}
+        for r in self.shots:
+            seq = r["sequence"] or "No sequence"
+            g = groups.get(seq)
+            if g is None:
+                g = groups[seq] = QTreeWidgetItem([seq])
+                g.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                g.setForeground(0, QColor("#8c93a3"))
+                self.tree.addTopLevelItem(g)
+            it = QTreeWidgetItem([r["code"]])
+            it.setData(0, Qt.ItemDataRole.UserRole, r)
+            g.addChild(it)
+            if r["id"] == current:
+                g.setExpanded(True)
+                self.tree.setCurrentItem(it)
+        self._building = False
+        if rows is not None and not rows:
+            message = "There are no shots in ShotGrid."
+        self.message.setText(message)
+        self.message.setVisible(bool(message))
+        self._filter(self.find.text())
+        cur = self.tree.currentItem()
+        if cur is not None:
+            self.tree.scrollToItem(cur)
+
+    def _filter(self, text: str):
+        """Show the shots whose name or sequence has the text; a search opens every group."""
+        text = text.strip().lower()
+        for i in range(self.tree.topLevelItemCount()):
+            g = self.tree.topLevelItem(i)
+            seq_hit = text in g.text(0).lower()
+            shown = 0
+            for k in range(g.childCount()):
+                it = g.child(k)
+                hit = not text or seq_hit or text in it.text(0).lower()
+                it.setHidden(not hit)
+                shown += hit
+            g.setHidden(shown == 0)
+            if text:
+                g.setExpanded(True)
+
+    def _current(self, cur, prev):
+        if self._building or cur is None:
+            return
+        r = cur.data(0, Qt.ItemDataRole.UserRole)
+        if r:
+            self.shotChosen.emit(r)
+
+    def select_shot(self, shot_id: int | None):
+        """Select a shot's row without saying it was chosen."""
+        for i in range(self.tree.topLevelItemCount()):
+            g = self.tree.topLevelItem(i)
+            for k in range(g.childCount()):
+                it = g.child(k)
+                if (it.data(0, Qt.ItemDataRole.UserRole) or {}).get("id") == shot_id:
+                    self._building = True
+                    g.setExpanded(True)
+                    self.tree.setCurrentItem(it)
+                    self._building = False
+                    self.tree.scrollToItem(it)
+                    return
+
+
+class VersionList(QWidget):
+    """A shot's Versions, newest first, each with its department, artist and date, and a
+    department filter when there are several."""
+
+    chosen = Signal(dict)       # a Version was selected
+    activated = Signal(dict)    # a Version was double-clicked (or Enter)
+    ALL = "All departments"
+
+    def __init__(self, empty: str = "No Versions of this shot in ShotGrid yet.", parent=None):
+        super().__init__(parent)
+        self.empty = empty
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.dept = QComboBox()
+        self.dept.setToolTip("Show the Versions of one department")
+        self.dept.currentIndexChanged.connect(lambda _: self._fill())
+        lay.addWidget(self.dept)
+        self.message = QLabel("")
+        self.message.setObjectName("Muted")
+        self.message.setWordWrap(True)
+        lay.addWidget(self.message)
+        self.list = QListWidget()
+        self.list.setObjectName("PlaylistList")
+        self.list.setIconSize(THUMB)
+        self.list.setSpacing(2)
+        self.list.setWordWrap(True)
+        self.list.currentItemChanged.connect(self._current)
+        self.list.itemActivated.connect(lambda it: self.activated.emit(it.data(Qt.ItemDataRole.UserRole)))
+        lay.addWidget(self.list, 1)
+        self.thumbs = Thumbs(self)
+        self.versions: list[dict] = []
+        self.extra: dict[int, dict] = {}   # version id -> {"path", "frames", "notes"} for Versions with notes here
+        self.current: int | None = None
+        self._building = False
+        self.set_versions(None)
+
+    def set_versions(self, versions: list[dict] | None, message: str = ""):
+        """A shot's Versions, newest first (fetch_shot_versions()'s), or None with why there are none."""
+        self.versions = versions or []
+        keep = self.dept.currentText()
+        steps = skd.version_steps(self.versions)
+        self.dept.blockSignals(True)
+        self.dept.clear()
+        self.dept.addItems([self.ALL, *steps])
+        if keep in steps:
+            self.dept.setCurrentText(keep)
+        self.dept.blockSignals(False)
+        self.dept.setVisible(len(steps) > 1)
+        if versions is not None and not versions:
+            message = self.empty
+        self.message.setText(message)
+        self.message.setVisible(bool(message))
+        self._fill()
+
+    def set_extra(self, extra: dict[int, dict], current: int | None):
+        """What a review file knows about the Versions: their footage and their notes."""
+        self.extra, self.current = extra, current
+        self._fill()
+
+    def shown(self) -> list[dict]:
+        dept = self.dept.currentText()
+        return [v for v in self.versions if dept in ("", self.ALL) or (v.get("step") or v.get("task")) == dept]
+
+    def _fill(self):
+        self._building = True
+        self.list.clear()
+        for v in self.shown():
+            x = self.extra.get(v["id"]) or {}
+            n = x.get("notes", 0)
+            note = f" · {n} note{'s' if n != 1 else ''}" if n else ""
+            it = QListWidgetItem(f"{v['code']}\n{skd.version_label(v)}{note}")
+            it.setToolTip(f"{v['code']}\n{v.get('description') or ''}".strip())
+            it.setData(Qt.ItemDataRole.UserRole, v)
+            it.setSizeHint(QSize(0, THUMB.height() + 16))
+            self.thumbs.apply(it, x.get("path"), x.get("frames", 1))
+            self.list.addItem(it)
+            if v["id"] == self.current:
+                self.list.setCurrentItem(it)
+        self._building = False
+
+    def _current(self, cur, prev):
+        if cur is not None and not self._building:
+            self.chosen.emit(cur.data(Qt.ItemDataRole.UserRole))
+
+    def selected(self) -> dict | None:
+        it = self.list.currentItem()
+        return it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+
+    def select_version(self, vid: int | None):
+        """Select a Version's row without saying it was chosen."""
+        self.current = vid
+        rows = [i for i in range(self.list.count()) if self.list.item(i).data(Qt.ItemDataRole.UserRole)["id"] == vid]
+        self._building = True
+        self.list.setCurrentRow(rows[0] if rows else -1)
+        self._building = False
+
+    def step(self, d: int):
+        """Select the next (1) or previous (-1) Version in the list."""
+        n = self.list.count()
+        if not n:
+            return
+        row = self.list.currentRow()
+        row = max(0, min(n - 1, (0 if d > 0 else n - 1) if row < 0 else row + d))
+        if row != self.list.currentRow():
+            self.list.setCurrentRow(row)
+
+
+class ShotsPanel(QWidget):
+    """The Shots tab: find a shot (by sequence, or by typing its name), then pick one of its
+    Versions, newest first, to review. Independent of the playlist tab."""
+
+    shotChosen = Signal(dict)       # {id, code, sequence}
+    versionChosen = Signal(dict)    # one of the shot's Versions
+    shotsRefreshRequested = Signal()
+    versionsRefreshRequested = Signal()
+    thumbReady = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+        self.finder = ShotFinder()
+        self.finder.shotChosen.connect(self.shotChosen)
+        self.finder.refreshRequested.connect(self.shotsRefreshRequested)
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(0, 6, 0, 0)
+        bl.setSpacing(6)
+        vhead = QHBoxLayout()
+        self.shot_name = QLabel("")
+        self.shot_name.setObjectName("ShotName")
+        vhead.addWidget(self.shot_name, 1)
+        self.versions_refresh = QToolButton()
+        self.versions_refresh.setIcon(icon("refresh"))
+        self.versions_refresh.setToolTip("Load this shot's Versions from ShotGrid again")
+        self.versions_refresh.clicked.connect(self.versionsRefreshRequested)
+        vhead.addWidget(self.versions_refresh)
+        bl.addLayout(vhead)
+        self.versions = VersionList()
+        self.versions.chosen.connect(self.versionChosen)
+        self.versions.thumbs.ready.connect(self.thumbReady)
+        bl.addWidget(self.versions, 1)
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.setChildrenCollapsible(False)
+        split.addWidget(self.finder)
+        split.addWidget(box)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 3)
+        lay.addWidget(split, 1)
+        # what the window and tests use directly
+        self.find, self.tree, self.list = self.finder.find, self.finder.tree, self.versions.list
+        self.set_shots, self.select_shot = self.finder.set_shots, self.finder.select_shot
+        self.set_versions, self.set_extra = self.versions.set_versions, self.versions.set_extra
+        self.select_version, self.step = self.versions.select_version, self.versions.step
+        self.set_shot(None)
+
+    def set_shot(self, shot: dict | None):
+        self.shot_name.setText(shot["code"] if shot else "")
+        self.versions_refresh.setVisible(shot is not None)
 
 
 # ---------------------------------------------------------------- notes trees

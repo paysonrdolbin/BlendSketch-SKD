@@ -434,17 +434,6 @@ def test_entity_versions_lists_the_shots_versions_newest_first():
     assert out["versions"][1]["paths"] == ["/x/A_140_v023_lighting.mov"]
 
 
-def test_compare_choices_leave_out_the_current_version():
-    this_year = __import__("datetime").date.today().year
-    data = {"version": 38352, "entity": "A_140", "versions": [
-        {"id": 38352, "code": "A_140_v025_lighting", "step": "Lighting", "artist": "Shinnae Lee", "created": f"{this_year}-11-20T10:00:00"},
-        {"id": 38001, "code": "A_140_v023_lighting", "step": "Lighting", "artist": "Shinnae Lee", "created": f"{this_year}-11-02T10:00:00"},
-        {"id": 37000, "code": "A_140_v004", "step": "Animation", "artist": "", "created": "2024-10-01T10:00:00"},
-    ]}
-    assert [label for _, label in skd.compare_choices(data)] == [
-        "A_140_v023_lighting · Shinnae Lee · Nov 2", "A_140_v004 · Animation · Oct 1, 2024"]
-
-
 def test_sg_playlist_id_only_for_playlists_opened_from_shotgrid():
     class P:
         def __init__(self, pid):
@@ -465,3 +454,81 @@ def test_footage_prefers_disk_then_the_cached_upload(tmp_path, monkeypatch):
     assert got == [("https://sg/v2", str(tmp_path / "cache" / "2" / "v2.mp4"))]
     with pytest.raises(skd.SKDError):
         skd.footage({"id": 3, "code": "v3", "paths": [], "movie": None}, "v3", lambda *a: None, lambda: False)
+
+
+# ---------------------------------------------------------------- the Shots tab
+
+def test_shots_lists_the_projects_shots_with_their_sequence():
+    sg = FakeSG()
+    seen = {}
+
+    def find(entity, filters, fields, **kw):
+        seen.update(entity=entity, filters=filters)
+        return [{"id": 7841, "code": "A_140", "sg_sequence": {"type": "Sequence", "id": 3, "name": "A"}, "sg_status_list": "ip"},
+                {"id": 7900, "code": None, "sg_sequence": None, "sg_status_list": None}]
+    sg.find = find
+    out = sg_helper.shots(sg, PROJECT)
+    assert seen["entity"] == "Shot" and ["project", "is", PROJECT] in seen["filters"]
+    assert out == [{"id": 7841, "code": "A_140", "sequence": "A", "status": "ip"},
+                   {"id": 7900, "code": "Shot 7900", "sequence": "", "status": ""}]
+
+
+def test_shot_versions_lists_one_shots_versions_newest_first():
+    import datetime as dt
+    sg = FakeSG()
+    sg.find_one = lambda entity, filters, fields: {"id": 7841, "code": "A_140"} if ["id", "is", 7841] in filters else None
+    seen = {}
+
+    def find(entity, filters, fields, **kw):
+        seen.update(entity=entity, filters=filters, kw=kw)
+        return [_version(38352, "A_140_v025_lighting", dt.datetime(2026, 11, 20), step=STEP_LGT)]
+    sg.find = find
+    out = sg_helper.shot_versions(sg, PROJECT, 7841)
+    assert ["entity", "is", {"type": "Shot", "id": 7841}] in seen["filters"]
+    assert seen["kw"]["order"] == [{"field_name": "created_at", "direction": "desc"}]
+    assert out["shot"] == {"id": 7841, "code": "A_140"}
+    assert [(v["id"], v["step"], v["shot"]) for v in out["versions"]] == [(38352, "Lighting", "A_140")]
+    with pytest.raises(LookupError):
+        sg_helper.shot_versions(sg, PROJECT, 1)
+
+
+def test_fetch_shots_sorts_by_sequence_then_name(monkeypatch):
+    monkeypatch.setattr(skd, "_helper", lambda *a, **kw: [
+        {"id": 3, "code": "B_010", "sequence": "B", "status": ""}, {"id": 1, "code": "x_loose", "sequence": "", "status": ""},
+        {"id": 2, "code": "A_140", "sequence": "A", "status": ""}, {"id": 4, "code": "A_020", "sequence": "A", "status": ""}])
+    assert [s["code"] for s in skd.fetch_shots()] == ["A_020", "A_140", "B_010", "x_loose"]
+
+
+def test_version_labels_and_departments():
+    this_year = __import__("datetime").date.today().year
+    v = {"id": 1, "code": "A_140_v025", "step": "Lighting", "artist": "Shinnae Lee", "created": f"{this_year}-11-20T10:00:00"}
+    assert skd.version_label(v) == "Lighting · Shinnae Lee · Nov 20"
+    assert skd.version_label({"id": 2, "code": "x", "task": "anim", "created": "2024-10-01T10:00:00"}) == "anim · Oct 1, 2024"
+    assert skd.version_label({"id": 3, "code": "x"}) == ""
+    assert skd.version_steps([v, {"step": "Animation"}, {"step": ""}, {"task": "comp"}, v]) == ["Animation", "comp", "Lighting"]
+
+
+def test_a_shots_review_file(tmp_path, monkeypatch):
+    from blendsketch.playlist import Playlist
+    monkeypatch.setattr(skd, "REVIEW_DIR", str(tmp_path))
+    path = skd.shot_notes_path(7841)
+    assert path == str(tmp_path / "shots" / "sg_shot_7841.bsplaylist")
+    pl = Playlist.create(path, "A_140", "dana", pid=skd.shot_file_id(7841), write=False)
+    assert not os.path.exists(path), "not written until a Version is opened"
+    assert skd.sg_shot_id(pl) == 7841 and skd.sg_playlist_id(pl) is None
+    movie = tmp_path / "A_140_v025.mov"
+    movie.write_bytes(b"x")
+    v = {"id": 38352, "code": "A_140_v025", "shot": "A_140", "artist": "Shinnae Lee"}
+    info = {"width": 1920, "height": 1080, "fps": 24, "frames": 48}
+    item = skd.add_version(pl, v, str(movie), info, "dana")
+    assert item["id"] == "sg38352" and item["label"] == "A_140_v025"
+    assert item["sg"] == {"version_id": 38352, "code": "A_140_v025", "shot": "A_140", "artist": "Shinnae Lee"}
+    item["comments"]["c1"] = {"id": "c1", "frame": 3, "text": "keep", "deleted": False}
+    other = tmp_path / "cache.mp4"
+    other.write_bytes(b"y")
+    again = skd.add_version(pl, v, str(other), info, "dana")
+    assert again is item and len(pl.items()) == 1 and item["comments"]["c1"]["text"] == "keep", "the same clip, relinked"
+    assert pl.resolve(item, []) == str(other)
+    skd.ensure_shots_dir()
+    pl.save()
+    assert Playlist.open(path).item("sg38352")["sg"]["version_id"] == 38352

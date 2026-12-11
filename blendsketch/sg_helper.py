@@ -7,6 +7,8 @@ pipeline's interpreter, which can import `env_sg` (the gitignored credentials) a
     python -I sg_helper.py <pipeline src> playlists
     python -I sg_helper.py <pipeline src> versions <playlist id>
     python -I sg_helper.py <pipeline src> entity_versions <version id>   (the shot's or asset's other Versions)
+    python -I sg_helper.py <pipeline src> shots         (the project's shots, for the Shots tab)
+    python -I sg_helper.py <pipeline src> shot_versions <shot id>
     python -I sg_helper.py <pipeline src> tasks <version id>
     python -I sg_helper.py <pipeline src> assets        (the assets an asset department's note can be about)
     python -I sg_helper.py <pipeline src> note          (the request as JSON on stdin)
@@ -100,16 +102,37 @@ def _version_row(v) -> dict:
     }
 
 
+def _versions_of(sg, project, entity) -> list:
+    """The entity's Versions, newest first, each with its department."""
+    rows = sg.find("Version", [["project", "is", project], ["entity", "is", _ref(entity)]],
+                   VERSION_FIELDS + ["sg_task.Task.step"],
+                   order=[{"field_name": "created_at", "direction": "desc"}], limit=MAX_VERSIONS)
+    return [dict(_version_row(r), step=(r.get("sg_task.Task.step") or {}).get("name") or "") for r in rows]
+
+
 def entity_versions(sg, project, version_id: int):
     """Every Version of the Version's shot or asset (it included), newest first, each with its
     department, for comparing one against another."""
     v = _version(sg, project, version_id)
-    rows = sg.find("Version", [["project", "is", project], ["entity", "is", _ref(v["entity"])]],
-                   VERSION_FIELDS + ["sg_task.Task.step"],
-                   order=[{"field_name": "created_at", "direction": "desc"}], limit=MAX_VERSIONS)
-    out = [dict(_version_row(r), step=(r.get("sg_task.Task.step") or {}).get("name") or "") for r in rows]
     return {"version": version_id, "entity": v["entity"].get("name"), "entity_type": v["entity"]["type"],
-            "versions": out}
+            "versions": _versions_of(sg, project, v["entity"])}
+
+
+def shots(sg, project):
+    """The project's shots, with their sequence, for picking one to review in the Shots tab."""
+    rows = sg.find("Shot", [["project", "is", project]], ["code", "sg_sequence", "sg_status_list"],
+                   order=[{"field_name": "code", "direction": "asc"}])
+    return [{"id": r["id"], "code": r["code"] or f"Shot {r['id']}", "sequence": (r["sg_sequence"] or {}).get("name") or "",
+             "status": r["sg_status_list"] or ""} for r in rows]
+
+
+def shot_versions(sg, project, shot_id: int):
+    """A shot's Versions, newest first, each with its department."""
+    shot = sg.find_one("Shot", [["project", "is", project], ["id", "is", shot_id]], ["code"])
+    if shot is None:
+        raise LookupError(f"Shot {shot_id} isn't in this project anymore.")
+    return {"shot": {"id": shot["id"], "code": shot["code"] or f"Shot {shot['id']}"},
+            "versions": _versions_of(sg, project, {"type": "Shot", "id": shot["id"]})}
 
 
 # ---------------------------------------------------------------- review notes
@@ -417,6 +440,10 @@ def main(argv, stdin=None):
         return versions(sg, project, int(rest[0]))
     if cmd == "entity_versions":
         return entity_versions(sg, project, int(rest[0]))
+    if cmd == "shots":
+        return shots(sg, project)
+    if cmd == "shot_versions":
+        return shot_versions(sg, project, int(rest[0]))
     if cmd == "tasks":
         return tasks(sg, project, int(rest[0]))
     if cmd == "assets":

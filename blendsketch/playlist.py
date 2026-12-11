@@ -168,8 +168,9 @@ class Playlist:
     # -- creation / IO
 
     @classmethod
-    def create(cls, path: str, name: str, author: str, pid: str | None = None) -> "Playlist":
-        """pid fixes the playlist's id, so two people creating the same file merge instead of overwriting."""
+    def create(cls, path: str, name: str, author: str, pid: str | None = None, write: bool = True) -> "Playlist":
+        """pid fixes the playlist's id, so two people creating the same file merge instead of overwriting.
+        With write=False the file isn't written until the first save."""
         t = now()
         data = {
             "format": FORMAT,
@@ -182,7 +183,8 @@ class Playlist:
             "items": {},
         }
         pl = cls(path, data)
-        pl.save()
+        if write:
+            pl.save()
         return pl
 
     @classmethod

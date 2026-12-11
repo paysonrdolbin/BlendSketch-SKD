@@ -9,8 +9,9 @@ import sys
 from PySide6.QtCore import QEvent, QObject, QProcess, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QMenu, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPlainTextEdit, QProgressDialog, QPushButton, QSizePolicy, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QProgressDialog, QPushButton, QSizePolicy, QSplitter, QStackedWidget, QTabWidget, QToolButton, QVBoxLayout,
+    QWidget,
     QAbstractSpinBox,
 )
 
@@ -18,11 +19,12 @@ import bootstrap
 
 from . import APP_NAME, skd, update
 from .canvas import Canvas
+from .compare_dialog import CompareDialog
 from .colors import author_color
 from .icons import icon
 from .media import ComparePlayer, MediaError, Player, VideoReader, frame_to_qimage, probe
 from .layers import LayerStore, layer_order, make_layer, migrate
-from .panels import ComposeBox, LayersPanel, NotesTree, PlaylistPanel, PrefsDialog, ShotNotesPanel, scroll_wrap
+from .panels import ComposeBox, LayersPanel, NotesTree, PlaylistPanel, PrefsDialog, ShotNotesPanel, ShotsPanel, scroll_wrap
 from .playlist import EXT, Playlist, PlaylistError, find_by_name, new_id, now
 from .prefs import Prefs
 from .skd_dialog import SKDOpenDialog, Worker
@@ -38,6 +40,18 @@ TOOLS = [("pen", "Pen", "P"), ("brush", "Soft brush: best for Multiply shading a
          ("smudge", "Smudge: drag the pixels of your selected layer", "S"),
          ("line", "Line", "L"), ("arrow", "Arrow", "A"), ("rect", "Rectangle", "R"), ("ellipse", "Ellipse", "O"),
          ("text", "Text", "T"), ("eraser", "Eraser: erases from your selected layer", "E"), ("picker", "Eyedropper (or hold Alt/Option)", "I")]
+
+
+# What each side tab (Playlist, Shots) keeps of its own: its file, clip, undo history, pixels,
+# what's hidden and whether it has unsaved changes. Switching tabs swaps them.
+SESSION = ("pl", "cur", "resolved", "infos", "last_frame", "hidden_layers", "hidden_comment_authors", "hidden_comments",
+           "undo_stack", "redo_stack", "dirty", "store", "picked_layer")
+
+
+def blank_session() -> dict:
+    return {"pl": None, "cur": None, "resolved": {}, "infos": {}, "last_frame": {}, "hidden_layers": set(),
+            "hidden_comment_authors": set(), "hidden_comments": set(), "undo_stack": [], "redo_stack": [],
+            "dirty": False, "store": LayerStore(), "picked_layer": {}}
 
 
 def is_text_input(w) -> bool:
@@ -126,6 +140,17 @@ class MainWindow(QMainWindow):
         self.compare_mode = "wipe"
         self.entity_versions: dict[int, dict | str] = {}  # version id -> its shot's versions, or why not
         self._versions_loading: set[int] = set()
+        # The side tabs: the one shown ("playlist" or "shots") and the other one's session (see SESSION)
+        self.tab = "playlist"
+        self._other = blank_session()
+        self.shots: list[dict] | None = None        # the project's shots, once loaded
+        self._shots_loading = False
+        self.shot: dict | None = None               # the shot open in the Shots tab
+        self.shot_versions: dict[int, dict] = {}    # shot id -> its Versions (fetch_shot_versions)
+        self._shot_versions_loading: set[int] = set()
+        self.compare_dialog: CompareDialog | None = None  # while the Compare Versions window is open
+        self.compare_tab = ""                       # the compare window's tab last used
+        self.compare_shot: dict | None = None       # the shot last picked under Another Shot
         self._build_ui()
         self._build_menus()
         self._wire()
@@ -161,8 +186,15 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(split)
 
         self.playlist_panel = PlaylistPanel()
-        self.playlist_panel.setMinimumWidth(230)
-        split.addWidget(self.playlist_panel)
+        self.shots_panel = ShotsPanel()
+        self.side_tabs = QTabWidget()
+        self.side_tabs.setObjectName("SideTabs")
+        self.side_tabs.addTab(self.playlist_panel, "Playlist")
+        self.side_tabs.addTab(self.shots_panel, "Shots")
+        self.side_tabs.setTabToolTip(0, "The playlist you're reviewing")
+        self.side_tabs.setTabToolTip(1, "Any shot's Versions and ShotGrid notes, apart from the playlist")
+        self.side_tabs.setMinimumWidth(250)
+        split.addWidget(self.side_tabs)
 
         center = QWidget()
         cl = QVBoxLayout(center)
@@ -255,12 +287,9 @@ class MainWindow(QMainWindow):
         self.compare_btn = QToolButton()
         self.compare_btn.setIcon(icon("compare"))
         self.compare_btn.setCheckable(True)
-        self.compare_btn.setToolTip("Compare Versions (C): compare this clip with another version of its shot or asset")
-        self.compare_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.compare_menu = QMenu(self.compare_btn)
-        self.compare_menu.aboutToShow.connect(self._fill_compare_menu)
-        self.compare_menu.aboutToHide.connect(lambda: self.compare_btn.setChecked(self.compare is not None))
-        self.compare_btn.setMenu(self.compare_menu)
+        self.compare_btn.setToolTip("Compare Versions (C): compare this clip with another Version of its shot, "
+                                    "a Version of another shot, another clip or a file")
+        self.compare_btn.clicked.connect(self.open_compare_dialog)
         row.addWidget(self.compare_btn)
         tbtn("fit", "Fit to view (F)", self.canvas.fit)
         self.mute_btn = QToolButton()
@@ -313,7 +342,7 @@ class MainWindow(QMainWindow):
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
         split.setStretchFactor(2, 0)
-        split.setSizes([240, 720, 520])
+        split.setSizes([270, 690, 520])
 
         self.status = self.statusBar()
         self.author_btn = QPushButton()
@@ -428,6 +457,9 @@ class MainWindow(QMainWindow):
         act(t, "Larger Brush", lambda: self.nudge_size(1.2), "]")
 
         v = mb.addMenu("&View")
+        act(v, "Playlist Tab", lambda: self.show_tab("playlist"), "Ctrl+Shift+1")
+        act(v, "Shots Tab", lambda: self.show_tab("shots"), "Ctrl+Shift+2")
+        v.addSeparator()
         self.a_marks = act(v, "Show Marks", self.toggle_marks, "H")
         self.a_marks.setCheckable(True)
         self.a_marks.setChecked(True)
@@ -436,7 +468,7 @@ class MainWindow(QMainWindow):
         act(v, "Zoom In", lambda: self.canvas.zoom_at(1.25, self.canvas.rect().center().toPointF()), QKeySequence.StandardKey.ZoomIn)
         act(v, "Zoom Out", lambda: self.canvas.zoom_at(0.8, self.canvas.rect().center().toPointF()), QKeySequence.StandardKey.ZoomOut)
         v.addSeparator()
-        act(v, "Compare Versions…", self._show_compare_menu, "C")
+        act(v, "Compare Versions…", self.open_compare_dialog, "C")
         self.a_wipe = act(v, "Compare: Wipe", lambda: self.set_compare_mode("wipe"), None)
         self.a_side = act(v, "Compare: Side by Side", lambda: self.set_compare_mode("side"), None)
         modes = QActionGroup(self)
@@ -523,6 +555,13 @@ class MainWindow(QMainWindow):
         pp.filesDropped.connect(self.add_media)
         pp.thumbReady.connect(self._refresh_playlist)
         pp.refreshRequested.connect(self.refresh_skd_playlist)
+        self.side_tabs.currentChanged.connect(self._tab_changed)
+        sp = self.shots_panel
+        sp.shotChosen.connect(self.open_shot)
+        sp.versionChosen.connect(self.open_shot_version)
+        sp.shotsRefreshRequested.connect(lambda: self._load_shots(force=True))
+        sp.versionsRefreshRequested.connect(lambda: self.shot and self._load_shot_versions(self.shot["id"], force=True))
+        sp.thumbReady.connect(self._refresh_playlist)
 
     # ================================================================ tools & settings
 
@@ -634,11 +673,13 @@ class MainWindow(QMainWindow):
     def _set_enabled(self, on: bool):
         for w in (self.a_add, self.a_relink, self.a_save):
             w.setEnabled(on)
+        self.a_add.setEnabled(on and self.tab == "playlist")  # a shot's file holds its ShotGrid Versions only
         for b in self.transport_buttons:
             b.setEnabled(on and bool(self.player.info) and self.player.frames > 1)
         self.compare_btn.setEnabled(on and bool(self.player.info))
 
     def new_playlist(self):
+        self.show_tab("playlist")
         start = self.pl.folder if self.pl else os.path.expanduser("~")
         path, _ = QFileDialog.getSaveFileName(self, "New playlist", os.path.join(start, f"Review{EXT}"), PLAYLIST_FILTER)
         if not path:
@@ -655,12 +696,14 @@ class MainWindow(QMainWindow):
         self._load_playlist(pl)
 
     def open_dialog(self):
+        self.show_tab("playlist")
         start = self.pl.folder if self.pl else os.path.expanduser("~")
         path, _ = QFileDialog.getOpenFileName(self, "Open playlist", start, PLAYLIST_FILTER + ";;All files (*)")
         if path:
             self.open_playlist(path)
 
     def open_playlist(self, path: str):
+        self.show_tab("playlist")
         if not self.maybe_save():
             return
         try:
@@ -682,15 +725,17 @@ class MainWindow(QMainWindow):
 
     def open_skd_playlist(self, playlist_id: int):
         """Fetch a ShotGrid playlist's footage in the background, then open its shared notes file."""
+        self.show_tab("playlist")
         if not self.maybe_save():
             return
         self._with_progress("SKD Open Playlist", "Reading the playlist from ShotGrid…",
                             lambda report, cancelled: skd.prepare(playlist_id, report, cancelled),
                             self._skd_loaded, "Couldn't open the playlist")
 
-    def _with_progress(self, title: str, text: str, fn, done, failed_title: str):
+    def _with_progress(self, title: str, text: str, fn, done, failed_title: str, after_failure=None):
         """Run fn(report, cancelled) in the background behind a progress dialog with Cancel;
-        done(result) gets its answer (None if cancelled), a failure is shown under failed_title."""
+        done(result) gets its answer (None if cancelled), a failure is shown under failed_title,
+        then after_failure() runs, if given."""
         progress = QProgressDialog(text, "Cancel", 0, 0, self)
         progress.setWindowTitle(title)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
@@ -710,7 +755,8 @@ class MainWindow(QMainWindow):
         worker.finished.connect(worker.deleteLater)  # only once the thread has stopped
         progress.canceled.connect(worker.cancel)
         worker.succeeded.connect(lambda r: (progress.close(), done(r)))
-        worker.failed.connect(lambda msg: (progress.close(), QMessageBox.warning(self, failed_title, msg)))
+        worker.failed.connect(lambda msg: (progress.close(), QMessageBox.warning(self, failed_title, msg),
+                                           after_failure and after_failure()))
         worker.start()
         progress.show()
 
@@ -794,6 +840,8 @@ class MainWindow(QMainWindow):
                                     f"{n} Version{'s' if n != 1 else ''} couldn't be added:\n\n" + "\n".join(r["skipped"]))
 
     def _load_playlist(self, pl: Playlist):
+        """Open a file in the tab shown: a playlist in the playlist tab, a shot's file in the Shots tab."""
+        playlist_tab = self.tab == "playlist"
         self.stop_compare()
         self.player.unload()
         self.pl = pl
@@ -812,9 +860,10 @@ class MainWindow(QMainWindow):
         self.hidden_layers = set(view.get("layers", []))
         self.hidden_comment_authors = set(view.get("comment_authors", []))
         self.hidden_comments = set(view.get("comments", []))
-        self.prefs.push_file(pl.path)
-        self.playlist_panel.setEnabled(True)
-        self.playlist_panel.set_playlist(pl.name, pl.path, skd.sg_playlist_id(pl) is not None)
+        if playlist_tab:
+            self.prefs.push_file(pl.path)
+            self.playlist_panel.setEnabled(True)
+            self.playlist_panel.set_playlist(pl.name, pl.path, skd.sg_playlist_id(pl) is not None)
         self.a_refresh.setEnabled(skd.sg_playlist_id(pl) is not None)
         self._resolve_all()
         converted = self._migrate()
@@ -823,10 +872,10 @@ class MainWindow(QMainWindow):
         items = pl.items()
         missing = [i for i in items if not self.resolved.get(i["id"])]
         self._refresh_playlist()
-        if items:
+        if items and playlist_tab:
             self.open_item(items[0]["id"])
         else:
-            self._no_item("This playlist is empty.\nAdd footage with “Add media”, or drop files on the playlist.")
+            self._no_item(self._empty_message())
         self._update_title()
         if missing:
             self.status.showMessage(f"{len(missing)} clip{'s' if len(missing) != 1 else ''} couldn't be found. Select one and relink it.", 8000)
@@ -849,10 +898,19 @@ class MainWindow(QMainWindow):
         maps = self.prefs.mappings
         self.resolved = {i["id"]: self.pl.resolve(i, maps) for i in self.pl.items()}
 
+    def _empty_message(self) -> str:
+        """What the viewer says with no clip open."""
+        if self.tab == "shots":
+            if self.pl is None:
+                return "Pick a shot in the Shots tab, then one of its Versions."
+            return f"Pick one of {self.pl.name}'s Versions in the Shots tab to review it."
+        return "This playlist is empty.\nAdd footage with “Add media”, or drop files on the playlist."
+
     def _update_title(self):
         if self.pl:
             # [*] shows the platform's unsaved-changes marker (a dot in the close button on macOS)
-            self.setWindowTitle(f"{self.pl.name}[*] — {APP_NAME}")
+            kind = " (shot)" if self.tab == "shots" else ""
+            self.setWindowTitle(f"{self.pl.name}{kind}[*] — {APP_NAME}")
             self.setWindowFilePath(self.pl.path)
             self.setWindowModified(self.dirty)
         else:
@@ -865,6 +923,9 @@ class MainWindow(QMainWindow):
 
     def _refresh_playlist(self):
         if not self.pl:
+            return
+        if self.tab == "shots":
+            self._refresh_shot_list()
             return
         rows = []
         for it in self.pl.items():
@@ -927,6 +988,9 @@ class MainWindow(QMainWindow):
         self.player.seek(self.last_frame.get(iid, 0))
 
     def step_clip(self, d):
+        if self.tab == "shots":
+            self.shots_panel.step(d)
+            return
         if not self.pl:
             return
         ids = [i["id"] for i in self.pl.items()]
@@ -986,7 +1050,7 @@ class MainWindow(QMainWindow):
         if items and self.cur is None:
             self.open_item(items[0]["id"])
         elif not items:
-            self._no_item("This playlist is empty.\nAdd footage with “Add media”, or drop files on the playlist.")
+            self._no_item(self._empty_message())
 
     def relink(self, iid):
         item = self.pl.item(iid) if self.pl else None
@@ -1425,8 +1489,9 @@ class MainWindow(QMainWindow):
             return
         self.compose.set_sending(True)
         self.status.showMessage("Sending the note to ShotGrid…")
+        playlist = pl.name if skd.sg_shot_id(pl) is None else ""
         worker = Worker(lambda report, cancelled: skd.send_note(
-            vid, note["departments"], text, frame + 1, author, note["priority"], playlist=pl.name), self)
+            vid, note["departments"], text, frame + 1, author, note["priority"], playlist=playlist), self)
 
         def sent(result):
             rec = skd.note_record(result)
@@ -1436,6 +1501,12 @@ class MainWindow(QMainWindow):
                 self.status.showMessage(f"Sent. {skd.note_summary(rec)}", 8000)
                 if self.cur == iid:
                     self._load_shot_notes(force=True)
+            elif self._other["pl"] is pl and pl.item(iid):
+                # you switched tabs while it was sending: the comment goes into the other tab's file
+                pl.put_record(iid, "comments", self._comment(frame, text, rec))
+                self._other["dirty"] = True
+                self.compose.done()
+                self.status.showMessage(f"Sent. {skd.note_summary(rec)}", 8000)
             else:
                 self.compose.set_sending(False)
                 self.status.showMessage(f"Sent, but its playlist was closed, so it isn't a comment here. {skd.note_summary(rec)}", 10000)
@@ -1460,13 +1531,16 @@ class MainWindow(QMainWindow):
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
-    def _add_comment(self, iid: str, frame: int, text: str, sg_note: dict | None = None):
+    def _comment(self, frame: int, text: str, sg_note: dict | None = None) -> dict:
         t = now()
         c = {"id": new_id(), "frame": frame, "author": self.prefs.author, "created": t, "modified": t,
              "deleted": False, "text": text}
         if sg_note:
             c["sg_note"] = sg_note
-        self._record_changes([("comments", None, c)], iid)
+        return c
+
+    def _add_comment(self, iid: str, frame: int, text: str, sg_note: dict | None = None):
+        self._record_changes([("comments", None, self._comment(frame, text, sg_note))], iid)
 
     def _version_id(self) -> int | None:
         return ((self._item() or {}).get("sg") or {}).get("version_id")
@@ -1747,6 +1821,15 @@ class MainWindow(QMainWindow):
             return True
         return False
 
+    def maybe_save_all(self) -> bool:
+        """Before quitting: offer to save each tab's unsaved changes. False if the user cancels."""
+        if not self.maybe_save():
+            return False
+        if self._other["pl"] is not None and self._other["dirty"]:
+            self.show_tab("shots" if self.tab == "playlist" else "playlist")
+            return self.maybe_save()
+        return True
+
     def _poll(self):
         if not self.pl:
             return
@@ -1765,65 +1848,271 @@ class MainWindow(QMainWindow):
         for it in self.pl.items():
             if it["id"] not in self.resolved:
                 self.resolved[it["id"]] = self.pl.resolve(it, self.prefs.mappings)
-        self.playlist_panel.set_playlist(self.pl.name, self.pl.path, skd.sg_playlist_id(self.pl) is not None)
+        if self.tab == "playlist":
+            self.playlist_panel.set_playlist(self.pl.name, self.pl.path, skd.sg_playlist_id(self.pl) is not None)
         cur = self._item()
         if self.cur and (cur is None or cur.get("deleted")):
             self.cur = None
             items = self.pl.items()
-            if items:
+            if items and self.tab == "playlist":
                 self.open_item(items[0]["id"])
             else:
-                self._no_item("This playlist is empty.")
+                self._no_item(self._empty_message())
         self._refresh_notes()
         self._refresh_playlist()
         self._update_title()
 
+    # ================================================================ side tabs
+
+    def show_tab(self, tab: str):
+        """Show the playlist tab or the Shots tab (switching the viewer to that tab's file)."""
+        self.side_tabs.setCurrentWidget(self.shots_panel if tab == "shots" else self.playlist_panel)
+
+    def _tab_changed(self, index: int):
+        tab = "shots" if self.side_tabs.widget(index) is self.shots_panel else "playlist"
+        if tab == self.tab:
+            return
+        if self.settings["tool"] == "text":
+            self.canvas._commit_text()  # text being typed belongs to this tab's clip
+        self.stop_compare()
+        if self.cur and self.player.info:
+            self.last_frame[self.cur] = self.player.frame
+        self._drop_pending_layer()
+        mine = {k: getattr(self, k) for k in SESSION}
+        for k, v in self._other.items():
+            setattr(self, k, v)
+        self._other = mine
+        self.tab = tab
+        self.player.unload()
+        self.canvas.set_store(self.store)
+        self._show_session()
+        if tab == "shots" and self.shots is None:
+            self._load_shots()
+
+    def _show_session(self):
+        """Show the tab's own file and clip, as they were when you left it."""
+        pl = self.pl
+        self.a_refresh.setEnabled(pl is not None and skd.sg_playlist_id(pl) is not None)
+        self.compose.set_tasks(None)
+        self.shot_notes_panel.set_notes(None)
+        if pl is None:
+            if self.tab == "playlist":
+                self._show_welcome()
+            else:
+                self.stack.setCurrentWidget(self.canvas)
+                self._no_item(self._empty_message())
+                self._set_enabled(False)
+            self._update_title()
+            return
+        self.stack.setCurrentWidget(self.canvas)
+        cur, self.cur = self.cur, None
+        self._poll()  # take in what others saved while this tab was hidden
+        item = pl.item(cur) if cur else None
+        if item is not None and not item.get("deleted"):
+            self.open_item(cur)
+        elif self.tab == "playlist" and pl.items():
+            self.open_item(pl.items()[0]["id"])
+        else:
+            self._no_item(self._empty_message())
+        self._refresh_playlist()
+        self._update_title()
+
+    # ---------------------------------------------------------------- the Shots tab
+
+    def _load_shots(self, force: bool = False):
+        """List the project's shots in the Shots tab (and the compare window), then reopen the shot
+        you had last in the Shots tab."""
+        if self._shots_loading:
+            return
+        self._shots_loading = True
+        current = self.shot and self.shot["id"]
+        self.shots_panel.set_shots(self.shots, "Loading shots from ShotGrid…", current)
+        worker = Worker(lambda report, cancelled: skd.fetch_shots(), self)
+
+        def loaded(rows):
+            self._shots_loading = False
+            self.shots = rows
+            self.shots_panel.set_shots(rows, "", self.shot and self.shot["id"])
+            if self.compare_dialog is not None:
+                self.compare_dialog.shots_arrived("")
+            last = next((r for r in rows if r["id"] == self.prefs.skd_shot), None)
+            if self.shot is None and last is not None and self.tab == "shots":
+                self.open_shot(last)
+
+        def failed(message):
+            self._shots_loading = False
+            self.shots_panel.set_shots(self.shots, f"Couldn't load the shots. {message}", self.shot and self.shot["id"])
+            if self.compare_dialog is not None:
+                self.compare_dialog.shots_arrived(message)
+
+        worker.succeeded.connect(loaded)
+        worker.failed.connect(failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def open_shot(self, shot: dict):
+        """Open a shot in the Shots tab: its shared review file, and its list of Versions."""
+        if self.tab != "shots":
+            self.show_tab("shots")
+        if self.shot and self.shot["id"] == shot["id"] and self.pl is not None:
+            self._load_shot_versions(shot["id"])
+            return
+        if not self.maybe_save():
+            self.shots_panel.select_shot(self.shot and self.shot["id"])
+            return
+        path = skd.shot_notes_path(shot["id"])
+        try:
+            if os.path.exists(path):
+                pl = Playlist.open(path)
+            else:  # written when its first Version is opened, so browsing shots leaves no empty files
+                pl = Playlist.create(path, shot["code"], self.prefs.author, pid=skd.shot_file_id(shot["id"]), write=False)
+        except PlaylistError as e:
+            QMessageBox.warning(self, "Couldn't open the shot's review notes", f"{e}\n\nThey live in {path}.")
+            self.shots_panel.select_shot(self.shot and self.shot["id"])
+            return
+        if pl.name != shot["code"]:
+            pl.rename(shot["code"])
+        self.shot = shot
+        self.prefs.skd_shot = shot["id"]
+        self.shots_panel.set_shot(shot)
+        self.shots_panel.select_shot(shot["id"])
+        self.shots_panel.set_versions(None)
+        self._load_playlist(pl)
+        self._load_shot_versions(shot["id"])
+
+    def _load_shot_versions(self, shot_id: int, force: bool = False):
+        """Show a shot's Versions in the Shots tab, fetching them the first time (or again, with force)."""
+        data = self.shot_versions.get(shot_id)
+        if data is not None and not force:
+            self.shots_panel.set_versions(data["versions"])
+            self._refresh_playlist()
+            return
+        if data is None:
+            self.shots_panel.set_versions(None, "Loading Versions from ShotGrid…")
+        self._get_shot_versions(shot_id, force)
+
+    def _get_shot_versions(self, shot_id: int, force: bool = False):
+        """Fetch a shot's Versions in the background, unless they're here (or on their way). The
+        Shots tab and the compare window are told when they arrive."""
+        if shot_id in self._shot_versions_loading or (shot_id in self.shot_versions and not force):
+            return
+        self._shot_versions_loading.add(shot_id)
+        worker = Worker(lambda report, cancelled: skd.fetch_shot_versions(shot_id), self)
+
+        def loaded(data):
+            self._shot_versions_loading.discard(shot_id)
+            self.shot_versions[shot_id] = data
+            self._shot_versions_arrived(shot_id, data, "")
+
+        def failed(message):
+            self._shot_versions_loading.discard(shot_id)
+            self._shot_versions_arrived(shot_id, self.shot_versions.get(shot_id), message)
+
+        worker.succeeded.connect(loaded)
+        worker.failed.connect(failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _shot_versions_arrived(self, shot_id: int, data: dict | None, message: str):
+        """data is the shot's Versions (the ones loaded before, if this load failed), or None."""
+        if self.shot is not None and self.shot["id"] == shot_id:
+            if data is not None:
+                self.shots_panel.set_versions(data["versions"])
+                if self.tab == "shots":
+                    self._refresh_playlist()
+            else:
+                self.shots_panel.set_versions(None, f"Couldn't load this shot's Versions. {message}")
+        if self.compare_dialog is not None:
+            self.compare_dialog.shot_versions_arrived(shot_id, data, message)
+
+    def _refresh_shot_list(self):
+        """Show which of the shot's Versions have notes here, with thumbnails of those on hand."""
+        extra = {}
+        for it in self.pl.items():
+            vid = (it.get("sg") or {}).get("version_id")
+            if vid:
+                info = self.infos.get(it["id"]) or it.get("info") or {}
+                extra[vid] = {"path": self.resolved.get(it["id"]), "frames": info.get("frames", 1),
+                              "notes": len(Playlist.live(it.get("layers", {}))) + len(Playlist.live(it["comments"]))}
+        self.shots_panel.set_extra(extra, self._version_id())
+
+    def open_shot_version(self, v: dict):
+        """Review one of the shot's Versions: its footage from disk, or downloaded into the shared
+        cache the first time. It becomes a clip in the shot's review file, which is saved, so
+        everyone reviewing the shot has the same clips."""
+        if self.tab != "shots" or self.pl is None:
+            return
+        iid = skd.item_id(v)
+        item = self.pl.item(iid)
+        if item is not None and not item.get("deleted") and self.resolved.get(iid):
+            self.open_item(iid)
+            self._refresh_playlist()
+            return
+        pl = self.pl
+        self._with_progress("Open Version", f"Getting {v['code']}…",
+                            lambda report, cancelled: skd.prepare_compare(v, report, cancelled),
+                            lambda r: self._shot_version_ready(pl, v, r), f"Couldn't get {v['code']}",
+                            lambda: self.shots_panel.select_version(self._version_id()))
+
+    def _shot_version_ready(self, pl: Playlist, v: dict, r: dict | None):
+        if r is None:
+            self.shots_panel.select_version(self._version_id())
+            self.status.showMessage("Cancelled", 3000)
+            return
+        if self.pl is not pl:
+            return  # another shot was opened meanwhile
+        item = skd.add_version(pl, v, r["path"], r["info"], self.prefs.author)
+        self.resolved[item["id"]] = r["path"]
+        self.infos[item["id"]] = r["info"]
+        self.dirty = True
+        try:
+            skd.ensure_shots_dir()
+        except OSError as e:
+            QMessageBox.warning(self, "Couldn't save the shot's review notes", f"{e}\n\nNotes for it live in {pl.path}.")
+        else:
+            self.save()  # the clip list is shared: save it so everyone reviewing the shot gets it
+        self.last_frame.pop(item["id"], None)
+        self.cur = None
+        self.open_item(item["id"])
+        self._refresh_playlist()
+
     # ================================================================ compare versions
 
-    def _show_compare_menu(self):
-        if self.player.info:
-            self.compare_btn.showMenu()
+    def open_compare_dialog(self):
+        """The Compare Versions window: pick another Version of the clip's shot, a Version of
+        another shot, another clip in the playlist or a file, and how to show it."""
+        dlg = self._make_compare_dialog()
+        if dlg is None:
+            self.compare_btn.setChecked(self.compare is not None)
+            return
+        try:
+            dlg.exec()
+        finally:
+            self.compare_dialog = None
+            dlg.deleteLater()
+        self.compare_btn.setChecked(self.compare is not None)
+        self._compare_chosen(dlg.choice)
 
-    def _fill_compare_menu(self):
-        """The Compare menu: the other Versions of the clip's shot or asset (loaded from ShotGrid
-        the first time), other clips in the playlist, a file, and how to show them."""
-        m = self.compare_menu
-        m.clear()
+    def _make_compare_dialog(self) -> CompareDialog | None:
         it = self._item()
         if not it or not self.player.info:
-            m.addAction("Open a clip to compare it").setEnabled(False)
+            return None
+        clips = []
+        if self.tab == "playlist":  # in the Shots tab, the shot's other Versions are on the first tab
+            clips = [(o["label"], self.resolved[o["id"]]) for o in self.pl.items()
+                     if o["id"] != self.cur and self.resolved.get(o["id"])]
+        self.compare_dialog = CompareDialog(self, it["label"], (it.get("sg") or {}).get("version_id"), clips)
+        return self.compare_dialog
+
+    def _compare_chosen(self, choice: dict | None):
+        if not choice:
             return
-        vid = (it.get("sg") or {}).get("version_id")
-        cur_vid = (self.compare or {}).get("vid")
-        if vid:
-            data = self.entity_versions.get(vid)
-            if data is None:
-                self._load_entity_versions(vid)
-                m.addAction("Loading versions from ShotGrid…").setEnabled(False)
-            elif isinstance(data, str):
-                m.addAction(f"Couldn't load the versions: {data}").setEnabled(False)
-                m.addAction("Try Again", lambda: (self.entity_versions.pop(vid, None), self._show_compare_menu()))
-            else:
-                choices = skd.compare_choices(data)
-                m.addSection(f"Other versions of {data['entity']}" if choices else f"{data['entity']} has no other versions")
-                for v, label in choices[:40]:
-                    a = m.addAction(label, lambda v=v: self.compare_with_version(v))
-                    a.setCheckable(True)
-                    a.setChecked(v["id"] == cur_vid)
-                if len(choices) > 40:
-                    more = m.addMenu(f"Older ({len(choices) - 40})")
-                    for v, label in choices[40:]:
-                        more.addAction(label, lambda v=v: self.compare_with_version(v))
-        others = [o for o in self.pl.items() if o["id"] != self.cur and self.resolved.get(o["id"])]
-        if others:
-            clips = m.addMenu("Another Clip in This Playlist")
-            for o in others:
-                clips.addAction(o["label"], lambda o=o: self.compare_with_file(self.resolved[o["id"]], o["label"]))
-        m.addAction("A File…", self._compare_file_dialog)
-        m.addSeparator()
-        for a in (self.a_wipe, self.a_side):
-            m.addAction(a)
-        m.addAction(self.a_stop_compare)
+        if choice["kind"] == "version":
+            self.compare_with_version(choice["version"])
+        elif choice["kind"] == "clip":
+            self.compare_with_file(choice["path"], choice["label"])
+        else:
+            self._compare_file_dialog()
 
     def _load_entity_versions(self, vid: int):
         if vid in self._versions_loading:
@@ -1834,14 +2123,14 @@ class MainWindow(QMainWindow):
         def loaded(data):
             self._versions_loading.discard(vid)
             self.entity_versions[vid] = data
-            if self.compare_menu.isVisible():
-                self._fill_compare_menu()
+            if self.compare_dialog is not None:
+                self.compare_dialog.versions_arrived(vid)
 
         def failed(message):
             self._versions_loading.discard(vid)
             self.entity_versions[vid] = message
-            if self.compare_menu.isVisible():
-                self._fill_compare_menu()
+            if self.compare_dialog is not None:
+                self.compare_dialog.versions_arrived(vid)
 
         worker.succeeded.connect(loaded)
         worker.failed.connect(failed)
@@ -2049,7 +2338,7 @@ class MainWindow(QMainWindow):
                           "<br><br>Frame-accurate review with blend-mode layers and shared playlists.")
 
     def closeEvent(self, e):
-        if not self.maybe_save():
+        if not self.maybe_save_all():
             e.ignore()
             return
         self.comparer.unload()

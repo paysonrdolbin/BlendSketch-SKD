@@ -715,13 +715,32 @@ def main():
         "version": vid, "entity": "A_140", "entity_type": "Shot", "versions": [v4, v3, v1]}
     skd.prepare_compare = lambda v, report, cancelled: {"version": v, "path": v["paths"][0], "info": probe(v["paths"][0])}
     assert win.compare_btn.isEnabled()
-    win._fill_compare_menu()
-    assert wait_for(lambda: 103 in win.entity_versions) and asked == [103]
-    win._fill_compare_menu()
-    labels = [a.text() for a in win.compare_menu.actions()]
-    assert not any(t.startswith("A_140_v003") for t in labels), "not the clip itself"
-    pick = next(a for a in win.compare_menu.actions() if a.text().startswith("A_140_v001"))
-    pick.trigger()
+
+    def compare_window():
+        dlg = win._make_compare_dialog()
+        dlg.show()
+        return dlg
+
+    def choose(dlg):
+        dlg.accept()
+        choice = dlg.choice
+        dlg.close()
+        win.compare_dialog = None
+        dlg.deleteLater()
+        win._compare_chosen(choice)
+        return choice
+
+    dlg = compare_window()
+    assert dlg.key() == "this" and "Loading" in dlg.mine.message.text()
+    assert wait_for(lambda: dlg.mine.list.count() == 2) and asked == [103]
+    assert dlg.tabs.tabText(0) == "Versions of A_140" and dlg.tabs.count() == 3, "this shot, another shot, the playlist's clips"
+    assert [dlg.mine.list.item(i).text().split("\n")[0] for i in range(2)] == ["A_140_v004", "A_140_v001"], "not the clip itself"
+    assert not dlg.ok.isEnabled() and dlg.stop_btn.isHidden()
+    dlg.mine.list.setCurrentRow(1)
+    assert dlg.ok.isEnabled()
+    pump(0.3)
+    dlg.grab().save(os.path.join(SHOTS, "13_compare_window.png"))
+    assert choose(dlg)["version"]["id"] == 101
     cv = win.canvas
     assert wait_for(lambda: win.compare and cv.compare_img is not None), "the compared version decodes"
     assert cv.compare_mode == "wipe" and cv.compare_labels == ("A_140_v003", "A_140_v001") and win.compare_btn.isChecked()
@@ -755,6 +774,116 @@ def main():
     win.open_item("sg104")
     assert win.compare is None and cv.compare_mode is None and not win.comparer.decoder and not win.compare_btn.isChecked()
     win.dirty = False
+
+    # --- comparing with another shot's Version, from the compare window's Another Shot tab
+    skd.fetch_shots = lambda: [{"id": 7841, "code": "A_140", "sequence": "A", "status": "ip"},
+                               {"id": 7900, "code": "B_010", "sequence": "B", "status": "ip"}]
+    b2 = dict(sg_version(201, "B_010_v002", a_mov), shot="B_010")
+    skd.fetch_shot_versions = lambda sid: {"shot": {"id": sid, "code": "B_010"}, "versions": [b2]}
+    dlg = compare_window()
+    dlg.tabs.setCurrentIndex(1)
+    assert dlg.key() == "other" and wait_for(lambda: dlg.finder.tree.topLevelItemCount() == 2), "the shots load"
+    dlg.finder.find.setText("b_0")
+    dlg.finder.tree.setCurrentItem(dlg.finder.tree.topLevelItem(1).child(0))
+    assert dlg.other_name.text() == "B_010" and wait_for(lambda: dlg.theirs.list.count() == 1)
+    dlg.theirs.list.setCurrentRow(0)
+    pump(0.3)
+    dlg.grab().save(os.path.join(SHOTS, "14_compare_another_shot.png"))
+    assert choose(dlg)["version"]["id"] == 201
+    assert wait_for(lambda: win.compare and win.compare["vid"] == 201 and cv.compare_img is not None)
+    assert cv.compare_labels == ("A_140_v004", "B_010_v002") and win.compare_btn.isChecked()
+    # it opens where you left it, with what you're comparing selected, and can stop comparing
+    dlg = compare_window()
+    assert dlg.key() == "other" and dlg.shot["id"] == 7900 and dlg.theirs.selected()["id"] == 201
+    side = next(b for b in dlg.modes.buttons() if b.text() == "Side by Side")
+    side.setChecked(True)
+    assert win.compare_mode == "side" and cv.compare_mode == "side", "the mode changes straight away"
+    assert not dlg.stop_btn.isHidden()
+    dlg.stop_btn.click()
+    win.compare_dialog = None
+    assert win.compare is None and cv.compare_mode is None
+    win.set_compare_mode("wipe")
+
+    # --- the Shots tab: any shot's Versions and notes, apart from the playlist
+    playlist, playlist_clip = win.pl, win.cur
+    win.player.seek(9)
+    pump(0.2)
+    skd.fetch_shots = lambda: [{"id": 7841, "code": "A_140", "sequence": "A", "status": "ip"},
+                               {"id": 7900, "code": "B_010", "sequence": "B", "status": "ip"}]
+    asked_versions = []
+    skd.fetch_shot_versions = lambda sid: asked_versions.append(sid) or {"shot": {"id": sid, "code": "A_140"},
+                                                                         "versions": [v4, v3, v1]}
+    win.show_tab("shots")
+    assert win.tab == "shots" and win.pl is None and win.cur is None and "Pick a shot" in win.canvas.message
+    assert not win.a_add.isEnabled() and not win.a_refresh.isEnabled()
+    sp = win.shots_panel
+    assert wait_for(lambda: win.shots is not None) and sp.tree.topLevelItemCount() == 2
+    sp.find.setText("b_0")
+    assert sp.tree.topLevelItem(0).isHidden() and not sp.tree.topLevelItem(1).isHidden(), "finding a shot by name"
+    sp.find.clear()
+    sp.tree.setCurrentItem(sp.tree.topLevelItem(0).child(0))  # A_140
+    shot_file = skd.shot_notes_path(7841)
+    assert win.shot["id"] == 7841 and win.pl.name == "A_140" and prefs.skd_shot == 7841
+    assert not os.path.exists(shot_file), "browsing a shot writes nothing"
+    assert wait_for(lambda: sp.list.count() == 3) and asked_versions == [7841]
+    assert sp.list.item(0).text().startswith("A_140_v004\nLighting · Shinnae Lee")
+    sp.list.setCurrentRow(1)  # A_140_v003
+    assert wait_for(lambda: win.cur == "sg103" and win.player.info), "picking a Version opens it"
+    assert os.path.exists(shot_file) and Playlist.open(shot_file).item("sg103"), "its clip is saved for everyone"
+    assert skd.sg_shot_id(win.pl) == 7841 and not win.dirty and win.windowTitle().startswith("A_140 (shot)")
+    assert win._version_id() == 103 and wait_for(lambda: win.shot_notes_panel.title.text().startswith("ShotGrid notes"))
+    win.goto(4)
+    assert wait_for(lambda: win.player.image(4) is not None and win.canvas.frame_img is not None)
+    win.set_tool("pen")
+    drag(win, [(400 + i * 30, 300) for i in range(12)])
+    assert len(Playlist.live(win._item()["layers"])) == 1 and win.dirty
+    pump(0.3)
+    win.grab().save(os.path.join(SHOTS, "12_shots_tab.png"))
+    # a note sent from the Shots tab names no playlist
+    shots_sent = []
+    skd.send_note = lambda *a, playlist=None: shots_sent.append((a, playlist)) or {
+        "id": 950, "step": "Lighting", "task": "Lighting", "to": ["Shinnae Lee"], "kickback": False, "priority": "2"}
+    win.add_comment("Warmer key on her face.", {"departments": [{"task": 1, "kickback": False}], "priority": "2"})
+    assert wait_for(lambda: len(Playlist.live(win._item()["comments"])) == 1)
+    assert shots_sent[0][1] == "" and shots_sent[0][0][0] == 103
+    assert "1 note" not in sp.list.item(1).text() and "2 notes" in sp.list.item(1).text()
+
+    # back to the playlist: its own clip, frame and file; the shot's drawing stays with the shot
+    win.show_tab("playlist")
+    assert win.tab == "playlist" and win.pl is playlist and win.cur == playlist_clip and win.stack.currentWidget() is win.canvas
+    assert wait_for(lambda: win.player.frame == 9), "you're back on your frame"
+    assert not win.dirty and win._other["dirty"], "each tab knows its own unsaved changes"
+    assert not any(c["text"].startswith("Warmer") for it in playlist.items() for c in it["comments"].values())
+    assert win.windowTitle().startswith("Dailies 11-30") and win.a_refresh.isEnabled()
+    win.undo()  # the playlist's undo history, not the shot's
+    assert win._other["pl"].item("sg103")["comments"] and len(Playlist.live(win._other["pl"].item("sg103")["layers"])) == 1
+    win.redo()
+    win.dirty = False
+    win.show_tab("shots")
+    assert win.cur == "sg103" and wait_for(lambda: win.player.frame == 4) and sp.list.currentRow() == 1
+    win.undo()
+    assert len(Playlist.live(win._item()["comments"])) == 0, "the Shots tab's own undo"
+    win.redo()
+    # Down/Up step through the shot's Versions
+    win.step_clip(1)
+    assert wait_for(lambda: win.cur == "sg101"), "the next Version down the list"
+    win.step_clip(-1)
+    assert wait_for(lambda: win.cur == "sg103")
+    # quitting asks about each tab's unsaved changes
+    asked = []
+    win._ask_save = lambda: asked.append(win.tab) or "discard"
+    win.show_tab("playlist")
+    win.dirty = True
+    win.show_tab("shots")
+    assert not win.dirty, "opening A_140_v001 (new to the shot's file) saved the file, drawing and all"
+    win.dirty = True
+    assert win.maybe_save_all() and sorted(asked) == ["playlist", "shots"]
+    # opening a playlist from the Shots tab goes to the playlist tab
+    win.show_tab("shots")
+    win.open_playlist(playlist.path)
+    assert win.tab == "playlist" and win.side_tabs.currentWidget() is win.playlist_panel and win._other["pl"] is not None
+    win.dirty = False
+    win._other["dirty"] = False
     print("ALL OK")
 
 

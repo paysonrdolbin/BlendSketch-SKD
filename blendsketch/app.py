@@ -32,7 +32,19 @@ QScrollArea {{ background: {PANEL}; border-left: 1px solid {LINE}; }}
 #Inspector QToolButton#PickButton:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 #Inspector QToolButton#VisToggle {{ color: #5b6170; padding: 2px 6px; font-family: Menlo, Consolas, monospace; font-size: 11px; }}
 #Inspector QToolButton#VisToggle:checked {{ color: {FG}; background: {RAISE}; border-color: {LINE}; }}
-PlaylistPanel {{ background: {PANEL}; border-right: 1px solid {LINE}; }}
+PlaylistPanel, ShotsPanel {{ background: {PANEL}; }}
+QTabWidget#SideTabs::pane {{ border: 0; border-right: 1px solid {LINE}; background: {PANEL}; }}
+QTabWidget#CompareTabs::pane {{ border: 0; padding-top: 8px; }}
+QTabWidget#SideTabs > QTabBar::tab, QTabWidget#CompareTabs > QTabBar::tab {{ background: {WELL}; color: {MUTED}; border: 1px solid {LINE}; padding: 6px 16px; font-weight: 600; }}
+QTabWidget#SideTabs > QTabBar::tab:first, QTabWidget#CompareTabs > QTabBar::tab:first {{ border-top-left-radius: 6px; border-bottom-left-radius: 6px; }}
+QTabWidget#SideTabs > QTabBar::tab:last, QTabWidget#CompareTabs > QTabBar::tab:last {{ border-top-right-radius: 6px; border-bottom-right-radius: 6px; }}
+QTabWidget#SideTabs > QTabBar::tab:selected, QTabWidget#CompareTabs > QTabBar::tab:selected {{ background: {RAISE}; color: {FG}; border-color: {ACCENT}; }}
+QTabWidget#SideTabs > QTabBar::tab:disabled {{ color: #5b6170; }}
+#ShotName {{ font-size: 16px; font-weight: 700; }}
+QTreeWidget#ShotTree {{ background: {WELL}; border: 1px solid {LINE}; border-radius: 6px; padding: 2px; outline: 0; show-decoration-selected: 0; }}
+QTreeWidget#ShotTree::item {{ padding: 3px 2px; border-radius: 4px; }}
+QTreeWidget#ShotTree::item:selected {{ background: {RAISE}; color: {FG}; border: 1px solid {ACCENT}; }}
+QTreeWidget#ShotTree::branch:selected {{ background: transparent; border: 0; }}
 
 QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 5px; }}
 QToolButton:hover {{ background: {RAISE}; }}

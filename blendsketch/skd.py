@@ -8,6 +8,9 @@ otherwise its ShotGrid upload is downloaded once into MEDIA_CACHE and shared fro
 Downloads nobody has opened for CACHE_DAYS are deleted; opening the playlist again
 downloads them again, and its notes are untouched.
 
+The Shots tab works the same way per shot: one shared .bsplaylist per ShotGrid shot in
+REVIEW_DIR/shots, whose clips are the shot's Versions opened there.
+
 ShotGrid is read through sg_helper.py, run with the pipeline's Python (see that file).
 """
 
@@ -168,33 +171,79 @@ def sg_playlist_id(pl) -> int | None:
     return int(m.group(1)) if m else None
 
 
+# ---------------------------------------------------------------- the Shots tab
+
+def fetch_shots() -> list[dict]:
+    """The project's shots: [{id, code, sequence, status}], by sequence, then name."""
+    rows = _helper("shots")
+    return sorted(rows, key=lambda r: (r["sequence"].lower() or "\uffff", r["code"].lower(), r["id"]))
+
+
+def fetch_shot_versions(shot_id: int) -> dict:
+    """{"shot": {id, code}, "versions": [...]}: the shot's Versions, newest first, each with its "step"."""
+    return _helper("shot_versions", str(int(shot_id)))
+
+
+def _when(created: str | None) -> str:
+    """"Nov 18", or "Oct 1, 2024" in another year; "" if there's no date."""
+    try:
+        d = dt.datetime.fromisoformat(created or "")
+    except ValueError:
+        return ""
+    return f"{d:%b} {d.day}" + (f", {d.year}" if d.year != dt.date.today().year else "")
+
+
+def version_label(v: dict) -> str:
+    """The second line of a Version in the Shots tab: "Lighting · Shinnae Lee · Nov 18"."""
+    return " · ".join(x for x in (v.get("step") or v.get("task") or "", v.get("artist") or "", _when(v.get("created"))) if x)
+
+
+def version_steps(versions: list[dict]) -> list[str]:
+    """The departments a shot's Versions were made in, A to Z, for the Shots tab's filter."""
+    return sorted({v.get("step") or v.get("task") or "" for v in versions} - {""}, key=str.lower)
+
+
+def shot_notes_path(shot_id: int) -> str:
+    """The shared review file for a shot's Versions: drawings and comments made in the Shots tab."""
+    return os.path.join(REVIEW_DIR, "shots", f"sg_shot_{int(shot_id)}.bsplaylist")
+
+
+def shot_file_id(shot_id: int) -> str:
+    """The id of a shot's review file, the same for everyone, so two people's copies merge."""
+    return f"sg_shot_{int(shot_id)}"
+
+
+def ensure_shots_dir():
+    _shared_dir(REVIEW_DIR)
+    _shared_dir(os.path.join(REVIEW_DIR, "shots"))
+
+
+def sg_shot_id(pl) -> int | None:
+    """The ShotGrid shot a BlendSketch file holds the Versions of (the Shots tab), if any."""
+    m = re.fullmatch(r"sg_shot_(\d+)", str(pl.data.get("id") or ""))
+    return int(m.group(1)) if m else None
+
+
+def add_version(pl, v: dict, path: str, info: dict, author: str) -> dict:
+    """Put a Version into a shot's review file as the clip `sg<version id>` (as in playlists), or
+    point its clip at this footage if the clip's footage can't be found. Returns the clip."""
+    iid = item_id(v)
+    item = pl.item(iid)
+    if item is None or item.get("deleted"):
+        item = pl.add_item(path, info, author, iid=iid)
+    else:
+        pl.relink(iid, path, info)
+    sg = {"version_id": v["id"], "code": v["code"], "shot": v.get("shot"), "artist": v.get("artist")}
+    item.update(sg=sg, label=v["code"], deleted=False, modified=now())
+    return item
+
+
 # ---------------------------------------------------------------- comparing versions
 
 def fetch_entity_versions(version_id: int) -> dict:
     """The Versions of a Version's shot or asset, newest first (sg_helper.entity_versions):
     {"version", "entity", "entity_type", "versions": [{id, code, artist, task, step, created, paths, movie, ...}]}."""
     return _helper("entity_versions", str(int(version_id)))
-
-
-def compare_choices(data: dict) -> list[tuple[dict, str]]:
-    """(version, label) for the Versions to compare the current one with: every other Version of
-    the shot or asset, newest first. "A_140_v023 · Lighting · Shinnae Lee · Nov 18" (the
-    department's name is left out when it's already in the Version's name)."""
-    out = []
-    for v in data.get("versions") or []:
-        if v["id"] == data.get("version"):
-            continue
-        dept = v.get("step") or v.get("task") or ""
-        when = ""
-        if v.get("created"):
-            try:
-                d = dt.datetime.fromisoformat(v["created"])
-                when = f"{d:%b} {d.day}" + (f", {d.year}" if d.year != dt.date.today().year else "")
-            except ValueError:
-                pass
-        parts = [v["code"], "" if dept.lower() in v["code"].lower() else dept, v.get("artist") or "", when]
-        out.append((v, " · ".join(x for x in parts if x)))
-    return out
 
 
 # ---------------------------------------------------------------- review notes
